@@ -12,34 +12,26 @@ import {
 import { useNavigate } from "react-router-dom";
 import { useLanguage } from "../i18n/LanguageContext";
 import { localizeTrader, formatAgentCurrency } from "./agentLocale";
-import { listOrdersAgainstMyConsignments } from "../handlers/order";
-import { listMyCommissions } from "../handlers/commission";
-import { listMyConsignments } from "../handlers/consignment";
-import { getMyLedger } from "../handlers/account";
-import { getMyProfile } from "../handlers/party";
+import { listSales } from "../handlers/sale";
+import { listCommissions } from "../handlers/commission";
+import { listConsignments } from "../handlers/consignment";
+import { listSuppliers } from "../handlers/supplier";
+import { getSupplierAccount } from "../handlers/account";
+import { getStoredUser } from "../handlers/auth";
 
 /**
  * AgentDashboard.jsx
- * Not one of the 5 files needing a full restyle — already used real
- * Tailwind classes and the LoginPage token set, so structure/markup is
- * left alone. This pass: real data, status split, one font-switching fix.
+ * Agent landing page, wired to the V2 API:
+ *   - recent sales       <- listSales()            (V1 "orders")
+ *   - commission earned  <- listCommissions()
+ *   - consigned stock    <- listConsignments()     (quantity_remaining of confirmed lots)
+ *   - owed to suppliers  <- each supplier's ledger account (getSupplierAccount);
+ *                           supplier balances are stored NEGATIVE when the
+ *                           agent owes them, so the sign is flipped
+ *   - welcome name       <- the name login() stored (no profile endpoint exists)
  *
- * FONT FIX: this file used to redefine .font-body itself to swap to Noto
- * Nastaliq Urdu when isUr — meaning ALL body text switched fonts in Urdu
- * mode. LoginPage's actual convention keeps .font-body permanently Inter
- * and only ever swaps headings (font-display <-> font-urdu). Matched that.
- *
- * STATUS: recent orders now show real order.status (fulfillment) only.
- * order.js is explicit that computed payment_status only comes back from
- * getOrder(orderId), the single-order detail call — not the list endpoint
- * this widget uses. Fetching that per-row for a 5-row preview isn't worth
- * the extra calls; full payment breakdown belongs on AgentOrders.jsx.
- *
- * LEDGER SHAPE IS UNCONFIRMED: account.js only says getMyLedger() returns
- * "their own party's ledger" — no field names given. normalizeLedgerEntry()
- * below is a best-effort guess (counterparty_name, amount, a sign/direction
- * to identify money owed to suppliers). Treat the "Owed to Suppliers" widget
- * as unverified until the real response shape is confirmed.
+ * The normalize* functions below map API shapes to what the JSX renders.
+ * Decimals arrive from the API as strings, hence Number().
  */
 
 const COLORS = {
@@ -56,43 +48,36 @@ const COLORS = {
   errorText: "#b5544a",
 };
 
-function normalizeOrder(raw) {
+// A sale can have several lines; show the first lot (+ how many more).
+function normalizeSale(raw) {
+  const items = raw.items ?? [];
+  const first = items[0]?.consignment_id;
   return {
-    id: raw.id,
-    consignedId: raw.consigned_id,
-    buyerName: raw.buyer?.name ?? raw.buyer_name ?? null,
-    amount: raw.total_amount,
-    quantity: raw.quantity_ordered,
-    status: raw.status, // fulfillment only — see file header
-    date: raw.created_at ?? null,
+    id: raw.sale_id,
+    consignedId: items.length > 1 ? `${first} +${items.length - 1}` : first ?? "—",
+    buyerName: raw.buyer_name ?? null,
+    amount: Number(raw.total_amount),
+    quantity: items.reduce((sum, i) => sum + Number(i.quantity), 0),
+    status: raw.status,
+    date: raw.sale_date ?? raw.created_at ?? null,
   };
 }
 
 function normalizeCommission(raw) {
   return {
-    id: raw.consigned_id,
-    commissionAmount: raw.commission_amount,
-    rate: raw.commission_rate,
+    id: raw.commission_id,
+    commissionAmount: Number(raw.commission_amount),
+    rate: Number(raw.commission_rate),
     date: raw.created_at ?? null,
   };
 }
 
 function normalizeConsignment(raw) {
   return {
-    id: raw.id,
-    quantity: raw.quantity_consigned,
+    id: raw.consignment_id,
+    quantity: Number(raw.quantity_remaining ?? 0), // stock still held, not the original amount
     status: raw.status,
-    date: raw.created_at ?? null,
-  };
-}
-
-// Guessed shape — see header note. Adjust field names once confirmed.
-function normalizeLedgerEntry(raw) {
-  return {
-    id: raw.id,
-    counterpartyName: raw.counterparty_name ?? raw.party_name ?? null,
-    amount: raw.amount ?? 0,
-    direction: raw.direction ?? (raw.amount < 0 ? "payable" : "receivable"),
+    date: raw.consigned_at ?? null,
   };
 }
 
@@ -106,28 +91,39 @@ export default function AgentDashboard() {
   const [commissions, setCommissions] = useState([]);
   const [consignments, setConsignments] = useState([]);
   const [ledger, setLedger] = useState([]);
-  const [profileName, setProfileName] = useState(null);
+  const profileName = getStoredUser()?.name ?? null;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
   async function fetchDashboard() {
     setLoading(true);
     setError(null);
-    const [ordersRes, commissionsRes, consignmentsRes, ledgerRes, profileRes] = await Promise.all([
-      listOrdersAgainstMyConsignments(),
-      listMyCommissions(),
-      listMyConsignments(),
-      getMyLedger(),
-      getMyProfile(),
+    const [salesRes, commissionsRes, consignmentsRes, suppliersRes] = await Promise.all([
+      listSales(),
+      listCommissions(),
+      listConsignments(),
+      listSuppliers({ limit: 500 }),
     ]);
-    const firstError = [ordersRes, commissionsRes, consignmentsRes, ledgerRes, profileRes].find((r) => r.error)?.error;
+    // what the agent owes each supplier lives on that supplier's ledger account
+    const accountRes = await Promise.all(
+      (suppliersRes.data ?? []).map((s) => getSupplierAccount(s.supplier_id))
+    );
+    const firstError = [salesRes, commissionsRes, consignmentsRes, suppliersRes, ...accountRes].find(
+      (r) => r.error
+    )?.error;
     if (firstError) setError(firstError);
 
-    setOrders((ordersRes.data ?? []).map(normalizeOrder));
+    setOrders((salesRes.data ?? []).map(normalizeSale));
     setCommissions((commissionsRes.data ?? []).map(normalizeCommission));
     setConsignments((consignmentsRes.data ?? []).map(normalizeConsignment));
-    setLedger((ledgerRes.data ?? []).map(normalizeLedgerEntry));
-    setProfileName(profileRes.data?.name ?? null);
+    setLedger(
+      (suppliersRes.data ?? []).flatMap((s, i) => {
+        const balance = Number(accountRes[i].data?.current_balance ?? 0);
+        return balance < 0
+          ? [{ id: s.supplier_id, counterpartyName: s.name, amount: -balance, direction: "payable" }]
+          : [];
+      })
+    );
     setLoading(false);
   }
 
@@ -160,7 +156,7 @@ export default function AgentDashboard() {
   const stats = useMemo(() => {
     const consignedInventory = consignments
       .filter((c) => c.status === "confirmed")
-      .reduce((s, c) => s + (c.quantity ?? 0), 0); // approximate — doesn't net out quantity already sold, that data isn't in this response
+      .reduce((s, c) => s + (c.quantity ?? 0), 0);
     const ordersFulfilled = orders.filter((o) => o.status === "completed").length;
     const commissionEarned = commissions.reduce((s, c) => s + (c.commissionAmount ?? 0), 0);
     const owedToSuppliers = ledger

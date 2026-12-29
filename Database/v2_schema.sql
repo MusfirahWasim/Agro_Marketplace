@@ -27,6 +27,7 @@ CREATE TABLE users (
     role                 ENUM('ADMIN', 'COMMISSION_AGENT') NOT NULL,
 
     active_status        TINYINT(1) NOT NULL DEFAULT 1,
+    is_approved          TINYINT(1) NOT NULL DEFAULT 1,
 
     created_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -37,7 +38,7 @@ CREATE TABLE users (
     UNIQUE KEY uq_users_email (email),
     UNIQUE KEY uq_users_cnic (cnic),
 
-    INDEX idx_users_role_status (role, active_status)
+    INDEX idx_users_role_status (role, is_approved, active_status)
 );
 
 
@@ -419,14 +420,15 @@ CREATE TABLE commissions (
 -- ============================================================
 -- 11. ACCOUNTS
 -- ============================================================
--- Each buyer and supplier has one financial account.
--- An account belongs to either a buyer OR a supplier.
+-- Each buyer, supplier, and commission agent has one financial account.
+-- Exactly one owner foreign key is set per account.
 
 CREATE TABLE accounts (
     account_id          INT UNSIGNED NOT NULL AUTO_INCREMENT,
 
     buyer_id            INT UNSIGNED NULL,
     supplier_id         INT UNSIGNED NULL,
+    agent_id            INT UNSIGNED NULL,
 
     opening_balance     DECIMAL(12,2) NOT NULL DEFAULT 0.00,
 
@@ -436,6 +438,7 @@ CREATE TABLE accounts (
 
     UNIQUE KEY uq_account_buyer (buyer_id),
     UNIQUE KEY uq_account_supplier (supplier_id),
+    UNIQUE KEY uq_account_agent (agent_id),
 
     CONSTRAINT fk_account_buyer
         FOREIGN KEY (buyer_id)
@@ -447,11 +450,18 @@ CREATE TABLE accounts (
         REFERENCES suppliers(supplier_id)
         ON DELETE RESTRICT,
 
+    CONSTRAINT fk_account_agent
+        FOREIGN KEY (agent_id)
+        REFERENCES commission_agents(agent_id)
+        ON DELETE RESTRICT,
+
     CONSTRAINT chk_account_owner
         CHECK (
-            (buyer_id IS NOT NULL AND supplier_id IS NULL)
+            (buyer_id IS NOT NULL AND supplier_id IS NULL AND agent_id IS NULL)
             OR
-            (buyer_id IS NULL AND supplier_id IS NOT NULL)
+            (buyer_id IS NULL AND supplier_id IS NOT NULL AND agent_id IS NULL)
+            OR
+            (buyer_id IS NULL AND supplier_id IS NULL AND agent_id IS NOT NULL)
         )
 );
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   SlidersHorizontal,
@@ -11,6 +11,9 @@ import {
   MapPin,
   IdCard,
 } from "lucide-react";
+import { listSuppliers, createSupplier } from "../handlers/supplier";
+import { listConsignments } from "../handlers/consignment";
+import { getSupplierAccount } from "../handlers/account";
 
 /**
  * AgentSuppliers.jsx
@@ -20,53 +23,6 @@ import {
  * Maps to `suppliers` (+ aggregated payable from `accounts`/`transactions`,
  * open lots from `consignments`).
  */
-
-const MOCK_SUPPLIERS = [
-  {
-    supplier_id: 201,
-    name: "Iqbal Farms",
-    phone: "0301-2233445",
-    cnic: "36101-1122334-5",
-    address: "Chak 45, Sahiwal",
-    open_consignments: 2,
-    payable_balance: 118000,
-    active_status: 1,
-    created_at: "2026-02-10",
-  },
-  {
-    supplier_id: 202,
-    name: "Nazir Produce Co.",
-    phone: "0312-9988112",
-    cnic: "36102-4433221-8",
-    address: "Mandi Road, Okara",
-    open_consignments: 1,
-    payable_balance: 0,
-    active_status: 1,
-    created_at: "2026-03-18",
-  },
-  {
-    supplier_id: 203,
-    name: "Chishti Estates",
-    phone: "0333-5566778",
-    cnic: "36103-7788990-1",
-    address: "Village Bhaipheru, Kasur",
-    open_consignments: 1,
-    payable_balance: 46200,
-    active_status: 1,
-    created_at: "2026-04-02",
-  },
-  {
-    supplier_id: 204,
-    name: "Green Valley Growers",
-    phone: "0345-2211334",
-    cnic: "36104-9988776-2",
-    address: "Raiwind Road, Lahore",
-    open_consignments: 0,
-    payable_balance: 0,
-    active_status: 0,
-    created_at: "2026-01-25",
-  },
-];
 
 const FILTERS = ["all", "active", "inactive", "has_payable"];
 const FILTER_LABEL = {
@@ -104,8 +60,85 @@ function emptyForm() {
   return { name: "", phone: "", cnic: "", address: "" };
 }
 
+// API supplier -> the shape this page renders. The API doesn't carry a
+// payable balance or open-lot count, so those are passed in separately.
+function toRow(s, { open = 0, payable = 0 } = {}) {
+  return {
+    supplier_id: s.supplier_id,
+    name: s.name,
+    phone: s.phone || "—",
+    cnic: s.cnic || "—",
+    address: s.billing_address || s.shipping_address || "—",
+    open_consignments: open,
+    payable_balance: payable,
+    active_status: s.active_status,
+    created_at: String(s.created_at).slice(0, 10),
+  };
+}
+
 export default function AgentSuppliers() {
-  const [suppliers, setSuppliers] = useState(MOCK_SUPPLIERS);
+  const [suppliers, setSuppliers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      setLoading(true);
+      const [supRes, consRes] = await Promise.all([
+        listSuppliers({ limit: 500 }),
+        listConsignments(),
+      ]);
+      if (cancelled) return;
+      if (supRes.error) {
+        setLoadError(supRes.error);
+        setLoading(false);
+        return;
+      }
+
+      // open lots per supplier, from this agent's own consignments
+      const openBySupplier = {};
+      for (const c of consRes.data || []) {
+        const open =
+          (c.status === "pending" || c.status === "confirmed") &&
+          Number(c.quantity_remaining) > 0;
+        if (open) {
+          openBySupplier[c.supplier_id] = (openBySupplier[c.supplier_id] || 0) + 1;
+        }
+      }
+
+      // payable = what the agent owes the supplier. Supplier ledger
+      // balances are stored NEGATIVE when owed, so flip the sign.
+      // (One account request per supplier — fine at this scale.)
+      const accounts = await Promise.all(
+        supRes.data.map((s) => getSupplierAccount(s.supplier_id))
+      );
+      if (cancelled) return;
+
+      let incomplete = Boolean(consRes.error);
+      const rows = supRes.data.map((s, i) => {
+        const acc = accounts[i];
+        if (acc.error) incomplete = true;
+        return toRow(s, {
+          open: openBySupplier[s.supplier_id] || 0,
+          payable: acc.data ? Math.max(0, -Number(acc.data.current_balance)) : 0,
+        });
+      });
+      setSuppliers(rows);
+      setLoadError(
+        incomplete
+          ? "Some balances or consignment counts couldn't be loaded and are shown as 0."
+          : null
+      );
+      setLoading(false);
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState(null);
@@ -122,34 +155,36 @@ export default function AgentSuppliers() {
         s.cnic.includes(q);
       const matchesFilter =
         filter === "all" ||
-        (filter === "active" && s.active_status === 1) ||
-        (filter === "inactive" && s.active_status === 0) ||
+        (filter === "active" && s.active_status) ||
+        (filter === "inactive" && !s.active_status) ||
         (filter === "has_payable" && s.payable_balance > 0);
       return matchesQuery && matchesFilter;
     });
   }, [suppliers, query, filter]);
 
   const totals = useMemo(() => {
-    const active = suppliers.filter((s) => s.active_status === 1).length;
+    const active = suppliers.filter((s) => s.active_status).length;
     const payable = suppliers.reduce((s, x) => s + x.payable_balance, 0);
     const openLots = suppliers.reduce((s, x) => s + x.open_consignments, 0);
     return { active, payable, openLots };
   }, [suppliers]);
 
-  function submitForm(e) {
+  async function submitForm(e) {
     e.preventDefault();
-    const newSupplier = {
-      supplier_id: Math.max(0, ...suppliers.map((s) => s.supplier_id)) + 1,
-      name: form.name,
-      phone: form.phone,
-      cnic: form.cnic,
-      address: form.address,
-      open_consignments: 0,
-      payable_balance: 0,
-      active_status: 1,
-      created_at: new Date().toISOString().slice(0, 10),
-    };
-    setSuppliers((prev) => [newSupplier, ...prev]);
+    setSaving(true);
+    setFormError(null);
+    const { data, error } = await createSupplier({
+      name: form.name.trim(),
+      phone: form.phone.trim() || undefined,
+      cnic: form.cnic.trim() || undefined,
+      billing_address: form.address.trim() || undefined,
+    });
+    setSaving(false);
+    if (error) {
+      setFormError(error);
+      return;
+    }
+    setSuppliers((prev) => [toRow(data), ...prev]);
     setForm(emptyForm());
     setFormOpen(false);
   }
@@ -181,6 +216,17 @@ export default function AgentSuppliers() {
       </div>
 
       <div className="px-6 sm:px-8">
+        {loadError && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#faeaea", color: "#b5544a" }}
+          >
+            {loadError}
+          </div>
+        )}
+        {loading && (
+          <p className="mt-6 text-sm cw-text-5c6b57">Loading suppliers…</p>
+        )}
         {/* Green spotlight — same card as the dashboard's "Owed to suppliers" */}
         <div className="mt-6 rounded-2xl cw-bg-1e4620 p-6 text-white shadow-sm">
           <div className="flex items-center gap-2">
@@ -224,7 +270,7 @@ export default function AgentSuppliers() {
           <StatCard
             icon={Sprout}
             label="Inactive"
-            value={suppliers.filter((s) => s.active_status === 0).length}
+            value={suppliers.filter((s) => !s.active_status).length}
             sub="Not currently supplying"
             tone="light"
           />
@@ -317,7 +363,7 @@ export default function AgentSuppliers() {
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 && (
+              {!loading && filtered.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-5 py-10 text-center">
                     <EmptyRow />
@@ -361,7 +407,7 @@ export default function AgentSuppliers() {
               </div>
             </button>
           ))}
-          {filtered.length === 0 && (
+          {!loading && filtered.length === 0 && (
             <div className="rounded-2xl bg-white p-8 shadow-sm cw-ring-1e4620-8">
               <EmptyRow />
             </div>
@@ -419,7 +465,10 @@ export default function AgentSuppliers() {
       {/* Register supplier drawer form */}
       {formOpen && (
         <Drawer
-          onClose={() => setFormOpen(false)}
+          onClose={() => {
+            setFormOpen(false);
+            setFormError(null);
+          }}
           title="Register supplier"
           eyebrow="New supplier"
         >
@@ -460,11 +509,20 @@ export default function AgentSuppliers() {
                 placeholder="Village / mandi / city"
               />
             </Field>
+            {formError && (
+              <div
+                className="rounded-xl px-4 py-2.5 text-sm"
+                style={{ background: "#faeaea", color: "#b5544a" }}
+              >
+                {formError}
+              </div>
+              )}
             <button
               type="submit"
+              disabled={saving}
               className="w-full rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95"
             >
-              Save supplier
+              {saving ? "Saving…" : "Save supplier"}
             </button>
           </form>
         </Drawer>

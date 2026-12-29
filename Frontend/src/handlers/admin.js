@@ -5,10 +5,7 @@ import { request } from "../api/request";
 // (users.user_id) — not commission_agents.agent_id.
 //
 // Agent rows come back as users: { user_id, role, name, phone, cnic, email,
-// active_status, created_at, updated_at }. There is no separate approval
-// field: a new signup is active_status=false until approved, and a
-// suspended agent is ALSO false, so "pending" and "suspended" can't be told
-// apart except via getPendingAgents().
+// active_status, is_approved, created_at, updated_at }.
 
 export async function getDashboardStats() {
   // AdminDashboard.jsx — system-wide aggregates. No formal schema on the
@@ -24,12 +21,14 @@ export async function getPendingAgents() {
 export async function getAgents(status) {
   // status: "active" | "inactive" | undefined (all). Filtered client-side —
   // the backend only returns the full list. NOTE "inactive" includes agents
-  // still pending approval as well as suspended ones.
+  // that have been approved but are currently suspended.
   const result = await request(api.get("/api/admin/agents"));
   if (!result.data || !status) return result;
   const wantActive = status === "active";
   return {
-    data: result.data.filter((a) => a.active_status === wantActive),
+    data: result.data.filter(
+      (agent) => agent.is_approved && agent.active_status === wantActive
+    ),
     error: null,
   };
 }
@@ -45,7 +44,7 @@ export async function rejectAgent(userId) {
 }
 
 export async function setAgentActive(userId, active) {
-  // suspend / reinstate an ALREADY-approved agent
+  // suspend / reinstate an already-approved agent
   return request(
     api.patch(`/api/admin/agents/${userId}/status`, { active_status: Boolean(active) })
   );

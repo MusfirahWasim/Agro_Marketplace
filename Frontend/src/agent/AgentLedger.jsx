@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   BookOpen,
@@ -9,72 +9,48 @@ import {
   Printer,
   Wallet,
 } from "lucide-react";
+import { listBuyers } from "../handlers/buyer";
+import { listSuppliers } from "../handlers/supplier";
+import { getBuyerAccount, getSupplierAccount, getAccountTransactions } from "../handlers/account";
 
 /**
  * AgentLedger.jsx
- * Agent — per-buyer / per-supplier statement.
+ * Agent — per-buyer / per-supplier statement. Wired to the V2 API.
  *
- * Aggregates `transactions` rows against `accounts` for a single party
- * (debit, credit, running balance), sourced from `sales`, `payments`,
- * and `commissions`. Replaces V1's SupplierReports.jsx: in V2 the agent
- * is the one who needs the full statement, for either side of the
- * ledger, not just suppliers.
+ * Each buyer and supplier has one ledger account; a statement is that
+ * account's transactions (sales, payments, consignments) with a running
+ * balance computed by the backend. Flow: pick a party -> look up its account
+ * (getBuyerAccount / getSupplierAccount) -> getAccountTransactions(account_id).
+ * Statements are fetched on demand and kept, so switching back is instant.
+ *
+ * SIGNS: the backend stores a buyer's balance positive when they owe the agent,
+ * and a supplier's balance NEGATIVE when the agent owes them. The page shows
+ * the amount OUTSTANDING on that party's side as a positive number, so a
+ * supplier's balances are flipped. A negative result means overpaid: a buyer's
+ * advance credit, or a supplier paid more than owed.
+ *
+ * Replaces V1's SupplierReports.jsx: in V2 the agent needs the full statement
+ * for either side of the ledger.
  */
-
-const PARTIES = [
-  { id: "B-301", type: "buyer", name: "Rashid Traders" },
-  { id: "B-302", type: "buyer", name: "Fatima Provision Store" },
-  { id: "B-303", type: "buyer", name: "Ali Wholesale Mart" },
-  { id: "S-201", type: "supplier", name: "Iqbal Farms" },
-  { id: "S-202", type: "supplier", name: "Nazir Produce Co." },
-  { id: "S-203", type: "supplier", name: "Chishti Estates" },
-];
-
-const MOCK_TRANSACTIONS = {
-  "B-301": [
-    { date: "2026-08-05", desc: "Sale #7741 — Basmati Rice x40 bags", debit: 55200, credit: 0 },
-    { date: "2026-08-18", desc: "Payment received (cash)", debit: 0, credit: 30000 },
-    { date: "2026-08-22", desc: "Sale #7799 — Wheat x10 ton", debit: 61000, credit: 0 },
-    { date: "2026-08-30", desc: "Payment received (cash)", debit: 0, credit: 40000 },
-  ],
-  "B-302": [
-    { date: "2026-07-14", desc: "Sale #7601 — Tomato x30 crate", debit: 2700, credit: 0 },
-    { date: "2026-07-15", desc: "Payment received (cash)", debit: 0, credit: 2700 },
-  ],
-  "B-303": [
-    { date: "2026-08-01", desc: "Sale #7710 — Red Onion x120 crate", debit: 13200, credit: 0 },
-    { date: "2026-08-10", desc: "Sale #7735 — Basmati Rice x50 bags", debit: 141550, credit: 0 },
-    { date: "2026-08-27", desc: "Payment received (cash)", debit: 0, credit: 25000 },
-  ],
-  "S-201": [
-    { date: "2026-08-02", desc: "Consignment #1029 — Potato x500 bags handed over", debit: 0, credit: 0 },
-    { date: "2026-08-20", desc: "Sales settled — commission deducted", debit: 0, credit: 178000 },
-    { date: "2026-08-29", desc: "Payment made (card)", debit: 60000, credit: 0 },
-  ],
-  "S-202": [
-    { date: "2026-07-12", desc: "Consignment #1041 — Red Onion x250 crate handed over", debit: 0, credit: 0 },
-    { date: "2026-07-20", desc: "Sales settled — commission deducted", debit: 0, credit: 27500 },
-    { date: "2026-07-21", desc: "Payment made (cash)", debit: 27500, credit: 0 },
-  ],
-  "S-203": [
-    { date: "2026-07-09", desc: "Consignment #1038 — Wheat x60 ton handed over", debit: 0, credit: 0 },
-    { date: "2026-08-22", desc: "Sales settled — commission deducted", debit: 0, credit: 76200 },
-    { date: "2026-08-25", desc: "Payment made (other)", debit: 30000, credit: 0 },
-  ],
-};
 
 function currency(n) {
   return `Rs ${Number(n).toLocaleString()}`;
 }
 
-function withRunningBalance(rows) {
-  let balance = 0;
-  return rows.map((r) => {
-    balance += r.credit - r.debit;
-    // For a buyer: debit (sale) increases what they owe, credit (payment) reduces it.
-    // For a supplier: credit (settlement due) increases what we owe, debit (payment) reduces it.
-    return { ...r, running_balance: balance };
-  });
+// API transaction -> a statement row. Decimals arrive as strings. The backend's
+// running_balance is positive when a BUYER owes and negative when a SUPPLIER is
+// owed, so supplier balances are flipped to read as "amount outstanding".
+// (0 - x, not -x, so a zero balance never renders as "-0".)
+function toStatementRow(t, isBuyer) {
+  const running = Number(t.running_balance);
+  return {
+    id: t.transaction_id,
+    date: String(t.transaction_date).slice(0, 10),
+    desc: t.description,
+    debit: Number(t.debit_amount),
+    credit: Number(t.credit_amount),
+    running_balance: isBuyer ? running : 0 - running,
+  };
 }
 
 function StatCard({ icon: Icon, label, value, sub, tone = "green" }) {
@@ -99,19 +75,76 @@ function StatCard({ icon: Icon, label, value, sub, tone = "green" }) {
 
 export default function AgentLedger() {
   const [query, setQuery] = useState("");
-  const [selectedId, setSelectedId] = useState(PARTIES[0].id);
+  const [selectedId, setSelectedId] = useState(null);
+  const [parties, setParties] = useState([]);
+  const [partiesLoading, setPartiesLoading] = useState(true);
+  const [partiesError, setPartiesError] = useState(null);
+  // party id -> { rows } | { error }, filled on demand
+  const [statements, setStatements] = useState({});
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadParties() {
+      const [buyersRes, suppliersRes] = await Promise.all([
+        listBuyers({ limit: 500 }),
+        listSuppliers({ limit: 500 }),
+      ]);
+      if (cancelled) return;
+      // inactive parties stay listed — a deactivated supplier can still be owed money
+      setParties([
+        ...(buyersRes.data ?? []).map((b) => ({
+          id: `B-${b.buyer_id}`, key: b.buyer_id, type: "buyer", name: b.name,
+        })),
+        ...(suppliersRes.data ?? []).map((s) => ({
+          id: `S-${s.supplier_id}`, key: s.supplier_id, type: "supplier", name: s.name,
+        })),
+      ]);
+      const problems = [buyersRes.error, suppliersRes.error].filter(Boolean);
+      setPartiesError(problems.length ? problems.join(" · ") : null);
+      setPartiesLoading(false);
+    }
+    loadParties();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const filteredParties = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return PARTIES;
-    return PARTIES.filter((p) => p.name.toLowerCase().includes(q));
-  }, [query]);
+    if (!q) return parties;
+    return parties.filter((p) => p.name.toLowerCase().includes(q));
+  }, [parties, query]);
 
-  const selectedParty = PARTIES.find((p) => p.id === selectedId);
-  const rows = useMemo(
-    () => withRunningBalance(MOCK_TRANSACTIONS[selectedId] || []),
-    [selectedId]
-  );
+  // nothing picked yet -> show the first party
+  const selectedParty = parties.find((p) => p.id === selectedId) ?? parties[0];
+  const isBuyer = selectedParty?.type === "buyer";
+
+  useEffect(() => {
+    if (!selectedParty || statements[selectedParty.id]) return;
+    const party = selectedParty;
+    async function loadStatement() {
+      const accountRes =
+        party.type === "buyer"
+          ? await getBuyerAccount(party.key)
+          : await getSupplierAccount(party.key);
+      let result;
+      if (accountRes.error) {
+        result = { error: accountRes.error };
+      } else {
+        const txRes = await getAccountTransactions(accountRes.data.account_id);
+        result = txRes.error
+          ? { error: txRes.error }
+          : { rows: txRes.data.map((t) => toStatementRow(t, party.type === "buyer")) };
+      }
+      setStatements((prev) => ({ ...prev, [party.id]: result }));
+    }
+    loadStatement();
+  }, [selectedParty, statements]);
+
+  const statement = selectedParty ? statements[selectedParty.id] : null;
+  const stmtLoading = Boolean(selectedParty) && !statement;
+  const stmtError = statement?.error ?? null;
+  const rows = useMemo(() => statement?.rows ?? [], [statement]);
 
   const totals = useMemo(() => {
     const debit = rows.reduce((s, r) => s + r.debit, 0);
@@ -120,8 +153,10 @@ export default function AgentLedger() {
     return { debit, credit, balance };
   }, [rows]);
 
-  const isBuyer = selectedParty?.type === "buyer";
-  const balanceLabel = isBuyer ? "Owes you" : "You owe";
+  const balanceLabel =
+    totals.balance < 0
+      ? isBuyer ? "Advance credit" : "Supplier owes you"
+      : isBuyer ? "Owes you" : "You owe";
 
   return (
     <div className="min-h-full cw-bg-faf8f3 pb-16">
@@ -173,6 +208,17 @@ export default function AgentLedger() {
         </p>
       </div>
 
+      {(partiesError || partiesLoading) && (
+        <div className="px-6 pt-6 sm:px-8">
+          {partiesError && (
+            <div className="rounded-2xl px-5 py-3 text-sm" style={{ background: "#faeaea", color: "#b5544a" }}>
+              {partiesError}
+            </div>
+          )}
+          {partiesLoading && <p className="text-sm cw-text-5c6b57">Loading buyers and suppliers…</p>}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-6 px-6 py-6 sm:px-8 lg:grid-cols-[280px_1fr]">
         {/* Party list */}
         <div className="rounded-2xl bg-white p-4 shadow-sm cw-ring-1e4620-8 lg:h-fit lg:sticky lg:top-6">
@@ -211,7 +257,7 @@ export default function AgentLedger() {
                 </span>
               </button>
             ))}
-            {filteredParties.length === 0 && (
+            {!partiesLoading && filteredParties.length === 0 && (
               <p className="px-3 py-4 text-center text-sm cw-text-8a9a86">
                 No match found.
               </p>
@@ -247,6 +293,10 @@ export default function AgentLedger() {
             <p className="mt-1 text-sm text-white/70">
               {totals.balance === 0
                 ? "This account is fully settled."
+                : totals.balance < 0
+                ? isBuyer
+                  ? "They've paid more than they owe — kept as advance credit."
+                  : "You've paid this supplier more than you owe."
                 : isBuyer
                 ? "Outstanding since their last purchase."
                 : "Still to be settled from your side."}
@@ -259,17 +309,24 @@ export default function AgentLedger() {
           <div className="mt-4 grid grid-cols-3 gap-3">
             <StatCard
               icon={ArrowDownCircle}
-              label={isBuyer ? "Total billed" : "Total settled"}
+              label={isBuyer ? "Total billed" : "Total paid"}
               value={currency(totals.debit || 0)}
               tone="light"
             />
             <StatCard
               icon={ArrowUpCircle}
-              label={isBuyer ? "Total received" : "Total paid"}
+              label={isBuyer ? "Total received" : "Total due"}
               value={currency(totals.credit)}
               tone="light"
             />
           </div>
+
+          {stmtLoading && <p className="mt-6 text-sm cw-text-5c6b57">Loading statement…</p>}
+          {stmtError && (
+            <div className="mt-6 rounded-2xl px-5 py-3 text-sm" style={{ background: "#faeaea", color: "#b5544a" }}>
+              {stmtError}
+            </div>
+          )}
 
           <div className="mt-6 overflow-hidden rounded-2xl bg-white shadow-sm cw-ring-1e4620-8">
             <table className="w-full text-left text-sm">
@@ -283,9 +340,9 @@ export default function AgentLedger() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r, i) => (
+                {rows.map((r) => (
                   <tr
-                    key={i}
+                    key={r.id}
                     className="border-b cw-border-1e4620-6 last:border-0"
                   >
                     <td className="px-5 py-3 cw-text-3d4a3a">{r.date}</td>
@@ -301,7 +358,7 @@ export default function AgentLedger() {
                     </td>
                   </tr>
                 ))}
-                {rows.length === 0 && (
+                {!stmtLoading && !stmtError && rows.length === 0 && (
                   <tr>
                     <td colSpan={5} className="px-5 py-10 text-center">
                       <div className="flex flex-col items-center gap-2 cw-text-8a9a86">

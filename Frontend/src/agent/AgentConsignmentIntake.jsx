@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Truck,
   PackagePlus,
@@ -13,41 +13,32 @@ import {
 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
 import { localizeTrader, formatAgentDate } from "./agentLocale";
-import { listAvailableSupplies } from "../handlers/supply";
-import { createConsignment, listMyConsignments, updateConsignmentStatus } from "../handlers/consignment";
+import { listSuppliers } from "../handlers/supplier";
+import { listSupplies, createSupply } from "../handlers/supplier_supply";
+import { listProducts } from "../handlers/product";
+import { createConsignment, listConsignments, updateConsignmentStatus } from "../handlers/consignment";
 
 /**
  * AgentConsignmentIntake.jsx
- * Commission Agent — creating a new consignment agreement against an
- * existing supply record, and reviewing/confirming recent intakes.
+ * Commission Agent — taking a supplier's stock on consignment, and
+ * reviewing/confirming recent intakes. Wired to the V2 API.
  *
- * IMPORTANT SHAPE CHANGE FROM THE OLD MOCK: this is NOT free-text "log a
- * delivery." createConsignment() requires a real supply_id — the supplier
- * already created that supply record (with their own cost_per_unit) via
- * supply.js. The agent only sets: quantity_consigned, selling_price_per_unit
- * (what THEY will resell at — separate from the supplier's cost), an
- * optional commission_rate (falls back to platform default if omitted),
- * and payment_term.
+ * V2 FLOW: suppliers don't log in, so the agent records what a supplier
+ * hands over (a "supply": product + quantity + the supplier's cost), then
+ * consigns some or all of it at a selling price. The form supports both:
+ *   - pick stock the supplier already has on file, or
+ *   - "Record new stock received…", which creates the supply first and then
+ *     consigns it. If the consignment step fails after the stock was
+ *     recorded, the new stock stays selected so a retry doesn't record it twice.
  *
- * KNOWN GAP: there is no handler anywhere in src/handlers/ that lets a
- * non-admin list suppliers. listAvailableSupplies(supplierId) needs a
- * supplierId, but nothing provides one. Until a real supplier-directory
- * endpoint exists, this screen takes a manual numeric Supplier ID input —
- * functional against the real API, but bad UX. Swap in a real picker once
- * that endpoint exists.
+ * The agent sets: quantity_consigned, selling_price_per_unit (what THEY resell
+ * at — separate from the supplier's cost), an optional commission_rate (the
+ * agent's default applies if omitted) and payment_term ("cash" | "credit").
  *
- * KNOWN GAP: payment_term's valid values aren't documented in any handler
- * file — left as free text rather than guessing an enum.
- *
- * STATUS MODEL: consignment.js documents 4 real states with specific valid
- * transitions — pending -> confirmed/cancelled, confirmed -> completed/
- * cancelled. The old mock only had 3 (confirmed/pending/rejected). Fixed
- * to the real 4-state model below. Only a confirmed consignment with stock
- * left becomes visible to buyers in the marketplace (per consignment.js).
- *
- * Confirm/cancel actions on pending rows are wired here since this is
- * where an agent would naturally act on an intake they just created —
- * flag if that action actually belongs on a different screen instead.
+ * STATUS MODEL: pending -> confirmed/cancelled, confirmed -> completed/
+ * cancelled. Only a confirmed consignment with stock left can be sold.
+ * Confirm/cancel are wired on pending rows here since this is where an agent
+ * acts on an intake they just created.
  */
 
 const COLORS = {
@@ -67,21 +58,37 @@ const COLORS = {
   errorText: "#b5544a",
 };
 
-// Single place to fix field names if the real consignment response differs.
+// API consignment -> the shape this page renders. Decimals arrive as strings.
 function normalizeConsignment(raw) {
   return {
-    id: raw.consigned_id,
-    supplyId: raw.supply_id,
-    itemName: raw.item_name ?? raw.supply?.item_name ?? null,
-    supplierId: raw.supplier_id ?? raw.supply?.supplier_id ?? null,
-    supplierName: raw.supplier?.name ?? raw.supplier_name ?? null,
-    unit: raw.unit ?? raw.supply?.unit ?? "kg",
-    quantity: raw.quantity_consigned,
-    sellingPrice: raw.selling_price_per_unit,
-    commissionRate: raw.commission_rate,
+    id: raw.consignment_id,
+    supplyId: raw.supplier_supply_id,
+    itemName: raw.product_name ?? null,
+    supplierId: raw.supplier_id ?? null,
+    supplierName: raw.supplier_name ?? null,
+    unit: raw.unit ?? "kg",
+    quantity: Number(raw.quantity_consigned),
+    sellingPrice: Number(raw.selling_price_per_unit),
+    commissionRate: raw.commission_rate == null ? null : Number(raw.commission_rate),
     paymentTerm: raw.payment_term,
     status: raw.status, // "pending" | "confirmed" | "completed" | "cancelled"
-    date: raw.consigned_at ?? raw.date ?? null,
+    date: raw.consigned_at ?? null,
+  };
+}
+
+// the server accepts up to 3 decimals; avoid float noise like 0.30000000000000004
+const round3 = (n) => Math.round(n * 1000) / 1000;
+
+function emptyForm() {
+  return {
+    supplyId: "", // an existing supply id, or "new"
+    quantity: "",
+    sellingPrice: "",
+    commissionRate: "",
+    paymentTerm: "credit",
+    productId: "",
+    received: "",
+    costPerUnit: "",
   };
 }
 
@@ -140,7 +147,7 @@ export default function AgentConsignmentIntake() {
   async function fetchIntakes() {
     setLoading(true);
     setLoadError(null);
-    const { data, error } = await listMyConsignments();
+    const { data, error } = await listConsignments();
     if (error) {
       setLoadError(error);
       setIntakes([]);
@@ -194,73 +201,147 @@ export default function AgentConsignmentIntake() {
     setTransitioningId(null);
   }
 
+  // quietly re-read the list after a new intake (no spinner flash)
+  async function refreshIntakes() {
+    const { data } = await listConsignments();
+    if (data) setIntakes(data.map(normalizeConsignment));
+  }
+
   // --- intake form ---
-  const [supplierIdInput, setSupplierIdInput] = useState("");
+  const [suppliers, setSuppliers] = useState([]);
+  const [products, setProducts] = useState([]);
+  const [supplierId, setSupplierId] = useState("");
+  const latestSupplier = useRef("");
   const [supplies, setSupplies] = useState([]);
   const [suppliesLoading, setSuppliesLoading] = useState(false);
   const [suppliesError, setSuppliesError] = useState(null);
 
-  const [form, setForm] = useState({
-    supplyId: "",
-    quantity: "",
-    sellingPrice: "",
-    commissionRate: "",
-    paymentTerm: "",
-  });
+  const [form, setForm] = useState(emptyForm);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState(null);
   const [submitted, setSubmitted] = useState(false);
 
-  async function handleFindSupplies(e) {
-    e.preventDefault();
-    if (!supplierIdInput) return;
-    setSuppliesLoading(true);
-    setSuppliesError(null);
-    setSupplies([]);
-    setForm((f) => ({ ...f, supplyId: "" }));
-    const { data, error } = await listAvailableSupplies(supplierIdInput);
-    if (error) {
-      setSuppliesError(error);
-    } else {
-      setSupplies(data ?? []);
+  useEffect(() => {
+    let cancelled = false;
+    async function loadLookups() {
+      const [supRes, prodRes] = await Promise.all([
+        listSuppliers({ limit: 500 }),
+        listProducts({ limit: 500 }),
+      ]);
+      if (cancelled) return;
+      if (supRes.data) setSuppliers(supRes.data.filter((s) => s.active_status));
+      if (prodRes.data) setProducts(prodRes.data);
+      const problems = [supRes.error, prodRes.error].filter(Boolean);
+      if (problems.length) setSuppliesError(problems.join(" · "));
     }
+    loadLookups();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // stock a supplier already has that can still be consigned
+  async function fetchSupplies(id) {
+    const { data, error } = await listSupplies(id);
+    if (error) return { error };
+    return {
+      data: data.filter((s) => s.status === "available" && Number(s.quantity_available) > 0),
+    };
+  }
+
+  async function handlePickSupplier(id) {
+    latestSupplier.current = id;
+    setSupplierId(id);
+    setSupplies([]);
+    setSuppliesError(null);
+    setSubmitError(null);
+    setForm((f) => ({ ...f, supplyId: "" }));
+    if (!id) return;
+    setSuppliesLoading(true);
+    const { data, error } = await fetchSupplies(id);
+    if (latestSupplier.current !== id) return; // a newer pick superseded this one
     setSuppliesLoading(false);
+    if (error) setSuppliesError(error);
+    else setSupplies(data);
   }
 
   function handleChange(field, value) {
     setForm((f) => ({ ...f, [field]: value }));
   }
 
-  const selectedSupply = supplies.find((s) => String(s.supply_id) === String(form.supplyId));
+  const isNewStock = form.supplyId === "new";
+  const selectedSupply = supplies.find((s) => String(s.supplier_supply_id) === String(form.supplyId));
+  const selectedProduct = products.find((p) => String(p.product_id) === String(form.productId));
+  const maxQuantity = isNewStock
+    ? Number(form.received) || undefined
+    : selectedSupply
+      ? Number(selectedSupply.quantity_available)
+      : undefined;
 
   async function handleSubmit(e) {
     e.preventDefault();
     setSubmitError(null);
-    if (!form.supplyId || !form.quantity || !form.sellingPrice || !form.paymentTerm) return;
+    if (!supplierId) return setSubmitError("Select the supplier first.");
+    if (!form.supplyId) return setSubmitError("Select stock to consign, or record new stock.");
+    if (!form.sellingPrice) return setSubmitError("Enter the selling price per unit.");
+
+    const received = Number(form.received);
+    if (isNewStock && (!form.productId || !(received > 0) || !(Number(form.costPerUnit) > 0))) {
+      return setSubmitError("Choose the product and enter the quantity received and the cost per unit.");
+    }
+    // for new stock, leaving the quantity blank consigns everything received
+    const quantity = form.quantity === "" ? (isNewStock ? received : NaN) : Number(form.quantity);
+    if (!(quantity > 0)) return setSubmitError("Enter the quantity to consign.");
+    if (maxQuantity !== undefined && quantity > maxQuantity) {
+      return setSubmitError(`Only ${maxQuantity} available to consign.`);
+    }
 
     setSubmitting(true);
-    const payload = {
-      supply_id: Number(form.supplyId),
-      quantity_consigned: Number(form.quantity),
+    let supplyId = Number(form.supplyId);
+
+    if (isNewStock) {
+      const { data: supply, error: supplyError } = await createSupply(Number(supplierId), {
+        product_id: Number(form.productId),
+        quantity_available: round3(received),
+        cost_per_unit: Number(form.costPerUnit),
+      });
+      if (supplyError) {
+        setSubmitting(false);
+        return setSubmitError(supplyError);
+      }
+      supplyId = supply.supplier_supply_id;
+    }
+
+    const { data, error } = await createConsignment({
+      supplier_supply_id: supplyId,
+      quantity_consigned: round3(quantity),
       selling_price_per_unit: Number(form.sellingPrice),
       payment_term: form.paymentTerm,
       ...(form.commissionRate ? { commission_rate: Number(form.commissionRate) } : {}),
-    };
-    const { data, error } = await createConsignment(payload);
-    setSubmitting(false);
+    });
 
     if (error) {
-      setSubmitError(error);
+      if (isNewStock) {
+        // the stock IS recorded now — select it so a retry doesn't record it twice
+        const fresh = await fetchSupplies(supplierId);
+        if (fresh.data) setSupplies(fresh.data);
+        setForm((f) => ({ ...f, supplyId: String(supplyId), quantity: String(round3(quantity)) }));
+        setSubmitError(
+          `The stock was recorded, but the consignment failed: ${error}. It's selected above — fix the details and try again.`
+        );
+      } else {
+        setSubmitError(error);
+      }
+      setSubmitting(false);
       return;
     }
-    if (data) {
-      setIntakes((prev) => [normalizeConsignment(data), ...prev]);
-    } else {
-      fetchIntakes();
-    }
-    setForm({ supplyId: "", quantity: "", sellingPrice: "", commissionRate: "", paymentTerm: "" });
+
+    setSubmitting(false);
+    if (data) refreshIntakes();
+    setForm(emptyForm());
     setSupplies([]);
-    setSupplierIdInput("");
+    setSupplierId("");
+    latestSupplier.current = "";
     setSubmitted(true);
     setTimeout(() => setSubmitted(false), 2500);
   }
@@ -322,32 +403,28 @@ export default function AgentConsignmentIntake() {
                 {t("agent.consignmentIntake.recordNewIntake")}
               </h2>
 
-              {/* Step 1: supplier + supply lookup — see file header note on the
-                  missing supplier-directory endpoint */}
-              <div className="mb-5 flex flex-wrap items-end gap-3 rounded-lg p-3" style={{ backgroundColor: COLORS.greige }}>
-                <div className="min-w-[160px] flex-1">
-                  <label className={fieldLabelClass} style={{ color: COLORS.label }}>
-                    {t("agent.consignmentIntake.form.supplierId") || "Supplier ID"}
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={supplierIdInput}
-                    onChange={(e) => setSupplierIdInput(e.target.value)}
-                    placeholder={t("agent.consignmentIntake.form.supplierIdPlaceholder") || "e.g. 14"}
-                    className={inputClass}
+              {/* Step 1: pick the supplier whose stock is being consigned */}
+              <div className="mb-5 rounded-lg p-3" style={{ backgroundColor: COLORS.greige }}>
+                <label className={fieldLabelClass} style={{ color: COLORS.label }}>
+                  Supplier
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Supplier"
+                    value={supplierId}
+                    onChange={(e) => handlePickSupplier(e.target.value)}
+                    className={`${inputClass} appearance-none`}
                     style={{ borderColor: COLORS.border, color: COLORS.ink, background: "#fff" }}
-                  />
+                  >
+                    <option value="">Select a supplier</option>
+                    {suppliers.map((s) => (
+                      <option key={s.supplier_id} value={s.supplier_id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  {suppliesLoading && <Loader2 size={16} className="animate-spin" color={COLORS.muted} />}
                 </div>
-                <button
-                  onClick={handleFindSupplies}
-                  disabled={!supplierIdInput || suppliesLoading}
-                  className="flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-medium transition-transform active:scale-[0.99] disabled:opacity-50"
-                  style={{ backgroundColor: COLORS.forest, color: "#fff" }}
-                >
-                  {suppliesLoading ? <Loader2 size={14} className="animate-spin" /> : <Search size={14} />}
-                  {t("agent.consignmentIntake.form.findSupplies") || "Find supplies"}
-                </button>
               </div>
               {suppliesError && (
                 <p className="mb-4 text-xs" style={{ color: COLORS.errorText }}>{suppliesError}</p>
@@ -360,26 +437,24 @@ export default function AgentConsignmentIntake() {
                       {t("agent.consignmentIntake.form.supply") || "Supply"}
                     </label>
                     <select
+                      aria-label="Stock"
                       value={form.supplyId}
                       onChange={(e) => handleChange("supplyId", e.target.value)}
-                      disabled={supplies.length === 0}
+                      disabled={!supplierId}
                       className={`${inputClass} appearance-none disabled:opacity-50`}
                       style={{ borderColor: COLORS.border, color: COLORS.ink, background: "#fff" }}
                     >
-                      <option value="">
-                        {supplies.length === 0
-                          ? (t("agent.consignmentIntake.form.noSuppliesYet") || "Look up a supplier first")
-                          : (t("agent.consignmentIntake.form.selectSupply") || "Select a supply")}
-                      </option>
+                      <option value="">{supplierId ? "Select stock" : "Select a supplier first"}</option>
+                      {supplierId && <option value="new">+ Record new stock received…</option>}
                       {supplies.map((s) => (
-                        <option key={s.supply_id} value={s.supply_id}>
-                          {s.item_name} — {s.current_stock} {s.unit} @ {t("buyer.common.currency")} {s.cost_per_unit}
+                        <option key={s.supplier_supply_id} value={s.supplier_supply_id}>
+                          {s.product_name} — {Number(s.quantity_available)} {s.unit} @ {t("buyer.common.currency")} {Number(s.cost_per_unit)}
                         </option>
                       ))}
                     </select>
                     {selectedSupply && (
                       <p className="mt-1.5 text-xs" style={{ color: COLORS.muted }}>
-                        {t("agent.consignmentIntake.form.stockAvailable") || "In stock"}: {selectedSupply.current_stock} {selectedSupply.unit}
+                        In stock: {Number(selectedSupply.quantity_available)} {selectedSupply.unit}
                       </p>
                     )}
                   </div>
@@ -390,10 +465,12 @@ export default function AgentConsignmentIntake() {
                     <input
                       type="number"
                       min="0"
-                      max={selectedSupply?.current_stock}
+                      step="any"
+                      max={maxQuantity}
+                      aria-label="Quantity to consign"
                       value={form.quantity}
                       onChange={(e) => handleChange("quantity", e.target.value)}
-                      placeholder="0"
+                      placeholder={isNewStock ? "All received" : "0"}
                       className={inputClass}
                       style={{ borderColor: COLORS.border, color: COLORS.ink, background: "#fff" }}
                     />
@@ -405,6 +482,8 @@ export default function AgentConsignmentIntake() {
                     <input
                       type="number"
                       min="0"
+                      step="any"
+                      aria-label="Selling price per unit"
                       value={form.sellingPrice}
                       onChange={(e) => handleChange("sellingPrice", e.target.value)}
                       placeholder="0"
@@ -420,6 +499,8 @@ export default function AgentConsignmentIntake() {
                       type="number"
                       min="0"
                       max="100"
+                      step="any"
+                      aria-label="Commission rate"
                       value={form.commissionRate}
                       onChange={(e) => handleChange("commissionRate", e.target.value)}
                       placeholder={t("agent.consignmentIntake.form.commissionRatePlaceholder") || "Platform default"}
@@ -428,20 +509,80 @@ export default function AgentConsignmentIntake() {
                     />
                   </div>
                   <div>
-                    {/* payment_term's valid values aren't documented anywhere
-                        in the handler files — free text until confirmed */}
-                    <label className={fieldLabelClass} style={{ color: COLORS.label }}>
+                                        <label className={fieldLabelClass} style={{ color: COLORS.label }}>
                       {t("agent.consignmentIntake.form.paymentTerm") || "Payment term"}
                     </label>
-                    <input
+                    <select
+                      aria-label="Payment term"
                       value={form.paymentTerm}
                       onChange={(e) => handleChange("paymentTerm", e.target.value)}
-                      placeholder={t("agent.consignmentIntake.form.paymentTermPlaceholder") || "e.g. net_30"}
-                      className={inputClass}
+                      className={`${inputClass} appearance-none`}
                       style={{ borderColor: COLORS.border, color: COLORS.ink, background: "#fff" }}
-                    />
+                    >
+                      <option value="credit">Credit</option>
+                      <option value="cash">Cash</option>
+                    </select>
                   </div>
                 </div>
+
+                {isNewStock && (
+                  <div className="mb-5 rounded-lg border p-4" style={{ borderColor: COLORS.border }}>
+                    <p className="mb-3 text-xs font-medium" style={{ color: COLORS.label }}>
+                      New stock received from this supplier
+                    </p>
+                    <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
+                      <div>
+                        <label className={fieldLabelClass} style={{ color: COLORS.label }}>Product</label>
+                        <select
+                          aria-label="Product"
+                          value={form.productId}
+                          onChange={(e) => handleChange("productId", e.target.value)}
+                          className={`${inputClass} appearance-none`}
+                          style={{ borderColor: COLORS.border, color: COLORS.ink, background: "#fff" }}
+                        >
+                          <option value="">Select a product</option>
+                          {products.filter((p) => p.active_status).map((p) => (
+                            <option key={p.product_id} value={p.product_id}>
+                              {p.name} ({p.unit})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className={fieldLabelClass} style={{ color: COLORS.label }}>
+                          Quantity received{selectedProduct ? ` (${selectedProduct.unit})` : ""}
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          aria-label="Quantity received"
+                          value={form.received}
+                          onChange={(e) => handleChange("received", e.target.value)}
+                          placeholder="0"
+                          className={inputClass}
+                          style={{ borderColor: COLORS.border, color: COLORS.ink, background: "#fff" }}
+                        />
+                      </div>
+                      <div>
+                        <label className={fieldLabelClass} style={{ color: COLORS.label }}>
+                          Supplier's cost per unit (Rs)
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="any"
+                          aria-label="Cost per unit"
+                          value={form.costPerUnit}
+                          onChange={(e) => handleChange("costPerUnit", e.target.value)}
+                          placeholder="0"
+                          className={inputClass}
+                          style={{ borderColor: COLORS.border, color: COLORS.ink, background: "#fff" }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {submitError && (
                   <div className="mb-4 rounded-lg px-3 py-2 text-sm" style={{ backgroundColor: COLORS.errorBg, color: COLORS.errorText }}>

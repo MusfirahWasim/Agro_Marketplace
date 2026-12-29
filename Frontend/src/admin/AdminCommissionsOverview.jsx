@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Search, Calendar, Loader2, Coins, Receipt, TrendingUp } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
-import Topbar from "./Topbar";
-import { getCommissions } from "../handlers/commission";
+import DemoDataNotice from "../common/DemoDataNotice";
+import { getDemoCommissions } from "../data/demoAdminData";
 
 /**
  * AdminCommissionsOverview.jsx
@@ -17,15 +17,7 @@ import { getCommissions } from "../handlers/commission";
  * via inline style, useLanguage()/t() for copy. Table layout for the ledger,
  * same as AdminSalesOverview, since these are dense financial rows.
  *
- * Expects:
- *   getCommissions({ startDate, endDate, query }) from ../handlers/commission.js
- *     -> resolves to an array shaped roughly like:
- *        { id, created_at, agent_id, agent_name, sale_id, buyer_name,
- *          sale_amount, rate, commission_amount }
- * The per-agent breakdown is computed client-side from this same array
- * rather than calling a separate endpoint — simplest option given the spec
- * doesn't name an aggregate-by-agent handler. Swap to a server-aggregated
- * call if the commission volume ever makes client-side summing too slow.
+ * Uses local preview data until an admin-scoped commission report endpoint exists.
  */
 
 const COLORS = {
@@ -137,13 +129,13 @@ export default function AdminCommissionsOverview() {
     async function load() {
       setStatus("loading");
       try {
-        const res = await getCommissions({
+        const res = getDemoCommissions({
           startDate: startDate || undefined,
           endDate: endDate || undefined,
           query: query.trim() || undefined,
         });
         if (cancelled) return;
-        setCommissions(res ?? []);
+        setCommissions(res);
         setStatus("ready");
       } catch (err) {
         if (cancelled) return;
@@ -198,9 +190,8 @@ export default function AdminCommissionsOverview() {
         .font-urdu { font-family: 'Noto Nastaliq Urdu', serif; }
       `}</style>
 
-      <Topbar />
-
       <div dir={isRTL ? "rtl" : "ltr"} className="flex-1 w-full font-body px-6 sm:px-12 py-10">
+        <DemoDataNotice />
         <header className="pb-5 mb-6 border-b" style={{ borderColor: COLORS.border }}>
           <h1 className={`text-3xl mb-1 ${isRTL ? "font-urdu" : "font-display"}`} style={{ color: COLORS.ink }}>
             {t("admin.commissionsOverview.title")}

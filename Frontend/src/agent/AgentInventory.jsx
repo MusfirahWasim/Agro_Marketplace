@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   SlidersHorizontal,
@@ -11,98 +11,37 @@ import {
   Banknote,
   CreditCard,
 } from "lucide-react";
+import { listConsignments } from "../handlers/consignment";
 
 /**
  * AgentInventory.jsx
- * Commission Agent — consigned inventory view.
- *
- * Maps directly to `supplier_agent_consignment`:
- * consigned_id, supply_id, supplier_id, quantity_consigned,
- * quantity_sold, quantity_remaining, payment_term, status, consigned_at.
+ * Commission Agent — consigned inventory view. Wired to the V2 API
+ * (GET /api/consignments, the agent's own consignments with product and
+ * supplier names, quantity_sold and quantity_remaining already joined).
  *
  * Each lot is shown as a "grain sack" fill — sold portion drains from
  * gold to green, giving the agent an instant read on sell-through
  * without reading numbers first.
  */
 
-// ---------------------------------------------------------------------
-// Mock data — shape matches supplier_agent_consignment (+ joined fields
-// from supplies/parties that the API would resolve server-side).
-// ---------------------------------------------------------------------
-const MOCK_CONSIGNMENTS = [
-  {
-    consigned_id: 1042,
-    item_name: "Basmati Rice",
-    unit: "bag",
-    supplier_name: "Iqbal Farms",
-    quantity_consigned: 400,
-    quantity_sold: 310,
-    quantity_remaining: 90,
-    payment_term: "credit",
-    status: "confirmed",
-    consigned_at: "2026-07-14",
-  },
-  {
-    consigned_id: 1041,
-    item_name: "Red Onion",
-    unit: "crate",
-    supplier_name: "Nazir Produce Co.",
-    quantity_consigned: 250,
-    quantity_sold: 250,
-    quantity_remaining: 0,
-    payment_term: "cash",
-    status: "completed",
-    consigned_at: "2026-07-12",
-  },
-  {
-    consigned_id: 1038,
-    item_name: "Wheat",
-    unit: "ton",
-    supplier_name: "Chishti Estates",
-    quantity_consigned: 60,
-    quantity_sold: 12,
-    quantity_remaining: 48,
-    payment_term: "credit",
-    status: "confirmed",
-    consigned_at: "2026-07-09",
-  },
-  {
-    consigned_id: 1035,
-    item_name: "Tomato",
-    unit: "crate",
-    supplier_name: "Green Valley Growers",
-    quantity_consigned: 180,
-    quantity_sold: 40,
-    quantity_remaining: 140,
-    payment_term: "cash",
-    status: "pending",
-    consigned_at: "2026-07-08",
-  },
-  {
-    consigned_id: 1029,
-    item_name: "Potato",
-    unit: "bag",
-    supplier_name: "Iqbal Farms",
-    quantity_consigned: 500,
-    quantity_sold: 500,
-    quantity_remaining: 0,
-    payment_term: "credit",
-    status: "completed",
-    consigned_at: "2026-07-02",
-  },
-  {
-    consigned_id: 1024,
-    item_name: "Green Chili",
-    unit: "crate",
-    supplier_name: "Nazir Produce Co.",
-    quantity_consigned: 90,
-    quantity_sold: 15,
-    quantity_remaining: 75,
-    payment_term: "cash",
-    status: "cancelled",
-    consigned_at: "2026-06-28",
-  },
-];
+// API consignment -> the lot shape this page renders. Decimals arrive from the
+// API as strings, hence Number(). (Quantities can be fractional, e.g. 2.5 ton.)
+function normalizeLot(raw) {
+  const consigned = Number(raw.quantity_consigned);
+  const sold = Number(raw.quantity_sold);
+  return {
+    consigned_id: raw.consignment_id,
+    item_name: raw.product_name ?? "—",
+    unit: raw.unit ?? "kg",
+    supplier_name: raw.supplier_name ?? "—",
+    quantity_consigned: consigned,
+    quantity_sold: sold,
+    quantity_remaining: Number(raw.quantity_remaining ?? consigned - sold),
+    payment_term: raw.payment_term,
+    status: raw.status, // "pending" | "confirmed" | "completed" | "cancelled"
+    consigned_at: raw.consigned_at ? String(raw.consigned_at).slice(0, 10) : "—",
+  };
+}
 
 const STATUS_STYLES = {
   pending: "bg-[#f0b84c]/15 text-[#8a5a10] ring-1 ring-[#f0b84c]/40",
@@ -160,9 +99,38 @@ export default function AgentInventory() {
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [selected, setSelected] = useState(null);
+  const [consignments, setConsignments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      const { data, error } = await listConsignments();
+      if (cancelled) return;
+      if (error) {
+        setLoadError(error);
+      } else {
+        setConsignments(
+          [...data]
+            .sort(
+              (a, b) =>
+                new Date(b.consigned_at) - new Date(a.consigned_at) ||
+                b.consignment_id - a.consignment_id
+            )
+            .map(normalizeLot)
+        );
+      }
+      setLoading(false);
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const filtered = useMemo(() => {
-    return MOCK_CONSIGNMENTS.filter((lot) => {
+    return consignments.filter((lot) => {
       const matchesStatus =
         statusFilter === "all" || lot.status === statusFilter;
       const q = query.trim().toLowerCase();
@@ -173,25 +141,25 @@ export default function AgentInventory() {
         String(lot.consigned_id).includes(q);
       return matchesStatus && matchesQuery;
     });
-  }, [query, statusFilter]);
+  }, [consignments, query, statusFilter]);
 
   const totals = useMemo(() => {
-    const consigned = MOCK_CONSIGNMENTS.reduce(
+    const consigned = consignments.reduce(
       (s, l) => s + l.quantity_consigned,
       0
     );
-    const sold = MOCK_CONSIGNMENTS.reduce((s, l) => s + l.quantity_sold, 0);
-    const remaining = MOCK_CONSIGNMENTS.reduce(
+    const sold = consignments.reduce((s, l) => s + l.quantity_sold, 0);
+    const remaining = consignments.reduce(
       (s, l) => s + l.quantity_remaining,
       0
     );
-    const activeLots = MOCK_CONSIGNMENTS.filter(
+    const activeLots = consignments.filter(
       (l) => l.status === "confirmed" || l.status === "pending"
     ).length;
     return { consigned, sold, remaining, activeLots };
-  }, []);
+  }, [consignments]);
 
-  const settledPendingCount = MOCK_CONSIGNMENTS.filter(
+  const settledPendingCount = consignments.filter(
     (l) => l.status === "completed"
   ).length;
 
@@ -215,6 +183,15 @@ export default function AgentInventory() {
       </div>
 
       <div className="px-6 sm:px-8">
+        {loadError && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#faeaea", color: "#b5544a" }}
+          >
+            {loadError}
+          </div>
+        )}
+        {loading && <p className="mt-6 text-sm text-[#5c6b57]">Loading consignments…</p>}
         {/* Green spotlight — mirrors the dashboard's "Owed to suppliers" accent card */}
         <div className="mt-6 rounded-2xl bg-[#1e4620] p-6 text-white shadow-sm">
           <div className="flex items-center gap-2">
@@ -238,7 +215,7 @@ export default function AgentInventory() {
           <StatCard
             icon={Wheat}
             label="Consigned lots"
-            value={MOCK_CONSIGNMENTS.length}
+            value={consignments.length}
             sub={`${totals.activeLots} active`}
             tone="green"
           />
@@ -375,7 +352,7 @@ export default function AgentInventory() {
                   </tr>
                 );
               })}
-              {filtered.length === 0 && (
+              {!loading && filtered.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-5 py-10 text-center">
                     <EmptyRow />
@@ -426,7 +403,7 @@ export default function AgentInventory() {
               </button>
             );
           })}
-          {filtered.length === 0 && (
+          {!loading && filtered.length === 0 && (
             <div className="rounded-2xl bg-white p-8 shadow-sm ring-1 ring-[#1e4620]/8">
               <EmptyRow />
             </div>

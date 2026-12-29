@@ -1,16 +1,95 @@
-from typing import List
+from typing import Iterable, List
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from fastapi import HTTPException
 
 from app.models.sale import Sale
 from app.models.sale_item import SaleItem
+from app.models.buyer import Buyer
+from app.models.commission import Commission
+from app.models.commission_agent import CommissionAgent
 from app.models.consignment import Consignment
+from app.models.user import User
 from app.schemas.sale import SaleCreate, SaleStatusUpdate
-from app.services.consignment_service import get_consignment_for_update, get_consignment
+from app.services.buyer_service import get_buyer
+from app.services.consignment_service import (
+    get_consignment_for_update,
+    get_consignment_labels,
+    get_consignment_raw,
+)
 from app.services.commission_service import create_commissions_for_sale
 from app.services.account_service import get_account, record_transaction
+
+
+async def _hydrate_sales(db: AsyncSession, sales: Iterable[Sale]) -> List[Sale]:
+    """
+    Fills in what SaleRead documents as "populated by the service layer", none
+    of which is a column and none of which anything else sets: buyer_name,
+    agent_name, and on every line product_name / unit / supplier_name /
+    commission_amount (None until the sale is completed). Expects `items` to
+    be loaded already (see _load_sales). A fixed handful of queries however
+    many sales are passed — not one per sale.
+    """
+    sales = list(sales)
+    if not sales:
+        return sales
+    lines = [item for sale in sales for item in sale.items]
+
+    buyer_names = dict(
+        (await db.execute(
+            select(Buyer.buyer_id, Buyer.name).where(Buyer.buyer_id.in_({s.buyer_id for s in sales}))
+        )).all()
+    )
+    agent_names = dict(
+        (await db.execute(
+            select(CommissionAgent.agent_id, User.name)
+            .join(User, CommissionAgent.user_id == User.user_id)
+            .where(CommissionAgent.agent_id.in_({s.agent_id for s in sales}))
+        )).all()
+    )
+    labels = await get_consignment_labels(db, (i.consignment_id for i in lines))
+    commissions = {}
+    if lines:
+        commissions = dict(
+            (await db.execute(
+                select(Commission.sale_item_id, Commission.commission_amount)
+                .where(Commission.sale_item_id.in_({i.sale_item_id for i in lines}))
+            )).all()
+        )
+
+    for sale in sales:
+        sale.buyer_name = buyer_names.get(sale.buyer_id)
+        sale.agent_name = agent_names.get(sale.agent_id)
+        for item in sale.items:
+            label = labels.get(item.consignment_id, {})
+            item.product_name = label.get("product_name")
+            item.unit = label.get("unit")
+            item.supplier_name = label.get("supplier_name")
+            item.commission_amount = commissions.get(item.sale_item_id)
+    return sales
+
+
+async def _load_sales(db: AsyncSession, *conditions, skip: int = 0, limit: int = None) -> List[Sale]:
+    """
+    Sales WITH their lines, hydrated. `items` must be eager-loaded: async
+    SQLAlchemy can't lazy-load it while the response is being serialised, which
+    is what made every sale endpoint return a 500. populate_existing refreshes a
+    Sale that is already in this session (e.g. one just created/modified) so
+    its lines are loaded too.
+    """
+    stmt = (
+        select(Sale)
+        .options(selectinload(Sale.items))
+        .where(*conditions)
+        .order_by(Sale.sale_id)
+        .execution_options(populate_existing=True)
+    )
+    if limit is not None:
+        stmt = stmt.offset(skip).limit(limit)
+    result = await db.execute(stmt)
+    return await _hydrate_sales(db, result.scalars().all())
 
 
 async def create_sale(db: AsyncSession, agent_id: int, created_by: int, data: SaleCreate) -> Sale:
@@ -40,7 +119,14 @@ async def create_sale(db: AsyncSession, agent_id: int, created_by: int, data: Sa
 
     created_by is the authenticated user's user_id, distinct from
     agent_id (commission_agents.agent_id).
+
+    Ownership: the buyer and every consignment must belong to this agent (404
+    otherwise) — both come straight from the client, so without this an agent
+    could debit another agent's buyer or sell another agent's stock. Checked
+    before anything is written.
     """
+    await get_buyer(db, data.buyer_id, agent_id)  # 404 if it isn't this agent's buyer
+
     sale = Sale(
         agent_id=agent_id,
         buyer_id=data.buyer_id,
@@ -55,6 +141,9 @@ async def create_sale(db: AsyncSession, agent_id: int, created_by: int, data: Sa
 
     for item_data in data.items:
         consignment = await get_consignment_for_update(db, item_data.consignment_id)
+
+        if consignment.agent_id != agent_id:
+            raise HTTPException(status_code=404, detail="Consignment not found")
 
         if consignment.status != "confirmed":
             raise HTTPException(
@@ -103,11 +192,14 @@ async def create_sale(db: AsyncSession, agent_id: int, created_by: int, data: Sa
     )
 
     await db.commit()
-    await db.refresh(sale)
-    return sale
+    # Re-read with lines + display fields. (Returning `sale` as-is here made the
+    # response fail AFTER the sale, ledger debit and stock deduction had already
+    # been committed — the agent saw a 500 and would retry, double-booking it.)
+    return await get_sale(db, sale.sale_id)
 
 
-async def get_sale(db: AsyncSession, sale_id: int) -> Sale:
+async def _get_sale_raw(db: AsyncSession, sale_id: int) -> Sale:
+    """The bare row, for code about to modify it (update_status)."""
     result = await db.execute(select(Sale).where(Sale.sale_id == sale_id))
     sale = result.scalar_one_or_none()
     if not sale:
@@ -115,22 +207,26 @@ async def get_sale(db: AsyncSession, sale_id: int) -> Sale:
     return sale
 
 
+async def get_sale(db: AsyncSession, sale_id: int) -> Sale:
+    sales = await _load_sales(db, Sale.sale_id == sale_id)
+    if not sales:
+        raise HTTPException(status_code=404, detail="Sale not found")
+    return sales[0]
+
+
 async def list_sales_for_agent(db: AsyncSession, agent_id: int) -> List[Sale]:
     """AgentSales.jsx — sales this agent has created."""
-    result = await db.execute(select(Sale).where(Sale.agent_id == agent_id))
-    return result.scalars().all()
+    return await _load_sales(db, Sale.agent_id == agent_id)
 
 
 async def list_sales_for_buyer(db: AsyncSession, buyer_id: int) -> List[Sale]:
     """AgentLedger.jsx — a given buyer's sale history."""
-    result = await db.execute(select(Sale).where(Sale.buyer_id == buyer_id))
-    return result.scalars().all()
+    return await _load_sales(db, Sale.buyer_id == buyer_id)
 
 
 async def list_all_sales(db: AsyncSession, skip: int = 0, limit: int = 100) -> List[Sale]:
     """AdminSalesOverview.jsx — every sale in the system, unfiltered."""
-    result = await db.execute(select(Sale).offset(skip).limit(limit))
-    return result.scalars().all()
+    return await _load_sales(db, skip=skip, limit=limit)
 
 
 VALID_SALE_TRANSITIONS = {
@@ -159,7 +255,7 @@ async def update_status(
     different id than commission_agents.agent_id) — the router supplies
     both from the same authenticated session.
     """
-    sale = await get_sale(db, sale_id)
+    sale = await _get_sale_raw(db, sale_id)
     if sale.agent_id != agent_id:
         raise HTTPException(status_code=403, detail="This sale does not belong to you")
 
@@ -177,7 +273,7 @@ async def update_status(
     if data.status == "cancelled":
         items_result = await db.execute(select(SaleItem).where(SaleItem.sale_id == sale.sale_id))
         for item in items_result.scalars().all():
-            consignment = await get_consignment(db, item.consignment_id)
+            consignment = await get_consignment_raw(db, item.consignment_id)
             consignment.quantity_sold -= item.quantity
             if consignment.status == "completed":
                 consignment.status = "confirmed"
@@ -205,5 +301,4 @@ async def update_status(
         await create_commissions_for_sale(db, sale, created_by)
 
     await db.commit()
-    await db.refresh(sale)
-    return sale
+    return await get_sale(db, sale.sale_id)  # with lines + display fields (incl. new commissions)

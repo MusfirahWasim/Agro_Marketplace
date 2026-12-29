@@ -1,9 +1,11 @@
-from typing import List, Optional
+from typing import Dict, Iterable, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from fastapi import HTTPException
 
 from app.models.consignment import Consignment
+from app.models.product import Product
+from app.models.supplier import Supplier
 from app.models.supplier_supply import SupplierSupply
 from app.models.commission_agent import CommissionAgent
 from app.schemas.consignment import ConsignmentCreate, ConsignmentStatusUpdate
@@ -13,6 +15,52 @@ from app.services.supplier_supply_service import (
     deduct_stock,
 )
 from app.services.account_service import get_account, record_transaction
+
+
+async def get_consignment_labels(
+    db: AsyncSession, consignment_ids: Iterable[int]
+) -> Dict[int, dict]:
+    """
+    consignment_id -> {product_name, unit, supplier_name}, in ONE query however
+    many consignments are asked about. Shared by sale_service and
+    commission_service, which need the same labels for their line items.
+    """
+    ids = set(consignment_ids)
+    if not ids:
+        return {}
+    rows = await db.execute(
+        select(Consignment.consignment_id, Product.name, Product.unit, Supplier.name)
+        .join(SupplierSupply, Consignment.supplier_supply_id == SupplierSupply.supplier_supply_id)
+        .join(Product, SupplierSupply.product_id == Product.product_id)
+        .join(Supplier, Consignment.supplier_id == Supplier.supplier_id)
+        .where(Consignment.consignment_id.in_(ids))
+    )
+    return {
+        cid: {"product_name": product, "unit": unit, "supplier_name": supplier}
+        for cid, product, unit, supplier in rows.all()
+    }
+
+
+async def hydrate_consignments(
+    db: AsyncSession, consignments: Iterable[Consignment]
+) -> List[Consignment]:
+    """
+    Fills in the fields ConsignmentRead documents as "populated by the service
+    layer" — product_name, unit, supplier_name and quantity_remaining. None of
+    them are columns, and nothing else in the app sets them, so without this
+    every one of them serialises as null (quantity_remaining included).
+
+    Costs a single extra query for the whole list, not one per row.
+    """
+    consignments = list(consignments)
+    labels = await get_consignment_labels(db, (c.consignment_id for c in consignments))
+    for c in consignments:
+        label = labels.get(c.consignment_id, {})
+        c.product_name = label.get("product_name")
+        c.unit = label.get("unit")
+        c.supplier_name = label.get("supplier_name")
+        c.quantity_remaining = c.quantity_consigned - c.quantity_sold
+    return consignments
 
 
 async def create_consignment(
@@ -78,11 +126,17 @@ async def create_consignment(
     )
 
     await db.commit()
-    await db.refresh(consignment)
-    return consignment
+    await db.refresh(consignment)  # loads server-default columns (consigned_at, ...)
+    return (await hydrate_consignments(db, [consignment]))[0]
 
 
-async def get_consignment(db: AsyncSession, consignment_id: int) -> Consignment:
+async def get_consignment_raw(db: AsyncSession, consignment_id: int) -> Consignment:
+    """
+    The bare row, with none of the display fields filled in. For internal use
+    by code that is about to modify the consignment (update_status here,
+    sale_service's cancel path) — anything that RETURNS a consignment to a
+    client should use get_consignment instead.
+    """
     result = await db.execute(
         select(Consignment).where(Consignment.consignment_id == consignment_id)
     )
@@ -90,6 +144,10 @@ async def get_consignment(db: AsyncSession, consignment_id: int) -> Consignment:
     if not consignment:
         raise HTTPException(status_code=404, detail="Consignment not found")
     return consignment
+
+
+async def get_consignment(db: AsyncSession, consignment_id: int) -> Consignment:
+    return (await hydrate_consignments(db, [await get_consignment_raw(db, consignment_id)]))[0]
 
 
 async def get_consignment_for_update(db: AsyncSession, consignment_id: int) -> Consignment:
@@ -113,13 +171,13 @@ async def get_consignment_for_update(db: AsyncSession, consignment_id: int) -> C
 async def list_consignments_for_agent(db: AsyncSession, agent_id: int) -> List[Consignment]:
     """AgentInventory.jsx — everything this agent currently manages."""
     result = await db.execute(select(Consignment).where(Consignment.agent_id == agent_id))
-    return result.scalars().all()
+    return await hydrate_consignments(db, result.scalars().all())
 
 
 async def list_consignments_for_supplier(db: AsyncSession, supplier_id: int) -> List[Consignment]:
     """AgentSuppliers.jsx detail view — a given supplier's consignment history."""
     result = await db.execute(select(Consignment).where(Consignment.supplier_id == supplier_id))
-    return result.scalars().all()
+    return await hydrate_consignments(db, result.scalars().all())
 
 
 async def list_available_consignments_for_agent(
@@ -138,7 +196,8 @@ async def list_available_consignments_for_agent(
     )
     # quantity_remaining is not stored — filter in Python since it's
     # computed, not queryable as a column
-    return [c for c in result.scalars().all() if (c.quantity_consigned - c.quantity_sold) > 0]
+    in_stock = [c for c in result.scalars().all() if (c.quantity_consigned - c.quantity_sold) > 0]
+    return await hydrate_consignments(db, in_stock)
 
 
 VALID_CONSIGNMENT_TRANSITIONS = {
@@ -152,7 +211,7 @@ VALID_CONSIGNMENT_TRANSITIONS = {
 async def update_status(
     db: AsyncSession, consignment_id: int, agent_id: int, data: ConsignmentStatusUpdate
 ) -> Consignment:
-    consignment = await get_consignment(db, consignment_id)
+    consignment = await get_consignment_raw(db, consignment_id)
     if consignment.agent_id != agent_id:
         raise HTTPException(status_code=403, detail="This consignment does not belong to you")
 
@@ -173,4 +232,4 @@ async def update_status(
     consignment.status = data.status
     await db.commit()
     await db.refresh(consignment)
-    return consignment
+    return (await hydrate_consignments(db, [consignment]))[0]

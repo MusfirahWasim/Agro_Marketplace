@@ -11,11 +11,9 @@ class SignupRequest(BaseModel):
     endpoint. role is not a field here (unlike v1's party_type) since
     there is only one possible signup role.
 
-    A newly created user is inserted with active_status=False (see
-    auth_service.py) — login is blocked until the Admin approves them.
-    active_status doubles as this approval gate; there is no separate
-    pending/approved/rejected field (per project decision — see
-    dependencies.py note).
+    A newly created user is inserted with active_status=False and
+    is_approved=False (see auth_service.py) — login is blocked until the
+    Admin approves them.
     """
     name: str = Field(..., max_length=100)
     email: EmailStr

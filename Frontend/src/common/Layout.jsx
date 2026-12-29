@@ -1,27 +1,27 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Outlet, NavLink, useNavigate } from "react-router-dom";
 import {
   Leaf,
   LayoutDashboard,
   Sprout,
   ShoppingCart,
-  Store,
-  ClipboardList,
   User,
   LogOut,
   Bell,
   Truck,
-  X,
-  Boxes,
+  ClipboardList,
+  ListOrdered,
   Percent,
   Landmark,
+  X,
+  Boxes,
   Sparkles,
   Wallet,
   FileText,
 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
 import LanguageSelector from "../i18n/LanguageSelector";
-import { getMyProfile } from "../handlers/party";
+import { getStoredUser, logout } from "../handlers/auth";
 import Topbar from "./Topbar";
 
 const COLORS = {
@@ -35,44 +35,38 @@ const COLORS = {
   sub: "#6b7568",
 };
 
+// Pages backed by supported APIs or clearly marked local preview data.
 const NAV_CONFIG = {
-  supplier: {
-    subtitleKey: "common.roles.supplier",
-    links: [
-      { to: "/supplier/dashboard", labelKey: "common.nav.dashboard", icon: LayoutDashboard },
-      { to: "/supplier/supplies", labelKey: "common.nav.mySupplies", icon: Sprout },
-      { to: "/supplier/consignments", labelKey: "common.nav.consignments", icon: Truck },
-      { to: "/supplier/payments", labelKey: "common.nav.payments", icon: Wallet },
-      { to: "/supplier/reports", labelKey: "common.nav.reports", icon: Sparkles },
-      { to: "/supplier/profile", labelKey: "common.nav.profile", icon: User },
-    ],
-  },
   agent: {
     subtitleKey: "common.roles.agent",
     links: [
       { to: "/agent/dashboard", labelKey: "common.nav.dashboard", icon: LayoutDashboard },
-      { to: "/agent/orders", labelKey: "common.nav.orders", icon: ClipboardList },
-      { to: "/agent/profile", labelKey: "common.nav.profile", icon: User },
       { to: "/agent/inventory", labelKey: "common.nav.inventory", icon: Boxes },
-      { to: "/agent/commissions", labelKey: "common.nav.commissions", icon: Percent },
-      { to: "/agent/settlements", labelKey: "common.nav.settlements", icon: Landmark },
       { to: "/agent/price-recommendations", labelKey: "common.nav.priceInsights", icon: Sparkles },
       { to: "/agent/buyers", labelKey: "common.nav.buyers", icon: User },
       { to: "/agent/suppliers", labelKey: "common.nav.suppliers", icon: Truck },
-      { to: "/agent/consignment-intake", labelKey: "common.nav.consignments", icon: ClipboardList },
       { to: "/agent/products", labelKey: "common.nav.products", icon: Sprout },
+      { to: "/agent/consignment-intake", labelKey: "common.nav.consignments", icon: ClipboardList },
       { to: "/agent/create-sale", labelKey: "common.nav.createSale", icon: ShoppingCart },
+      { to: "/agent/orders", labelKey: "common.nav.orders", icon: ListOrdered },
       { to: "/agent/payments", labelKey: "common.nav.payments", icon: Wallet },
       { to: "/agent/receipts", labelKey: "common.nav.receipts", icon: Wallet },
+      { to: "/agent/commissions", labelKey: "common.nav.commissions", icon: Percent },
+      { to: "/agent/settlements", labelKey: "common.nav.settlements", icon: Landmark },
       { to: "/agent/ledger", labelKey: "common.nav.ledger", icon: FileText },
+      { to: "/agent/profile", labelKey: "common.nav.profile", icon: User },
     ],
   },
-  buyer: {
-    subtitleKey: "common.roles.buyer",
+  admin: {
+    subtitleKey: "common.roles.admin",
     links: [
-      { to: "/buyer/marketplace", labelKey: "common.nav.marketplace", icon: Store },
-      { to: "/buyer/orders", labelKey: "common.nav.myOrders", icon: ShoppingCart },
-      { to: "/buyer/profile", labelKey: "common.nav.profile", icon: User },
+      { to: "/admin/dashboard", labelKey: "common.nav.dashboard", icon: LayoutDashboard },
+      { to: "/admin/agents", labelKey: "common.nav.agents", icon: User },
+      { to: "/admin/sales", labelKey: "common.nav.salesOverview", icon: ShoppingCart },
+      { to: "/admin/commissions", labelKey: "common.nav.commissionsOverview", icon: Percent },
+      { to: "/admin/balances", labelKey: "common.nav.outstandingBalances", icon: Wallet },
+      { to: "/admin/parties", labelKey: "common.nav.buyersSuppliers", icon: Truck },
+      { to: "/admin/profile", labelKey: "common.nav.profile", icon: User },
     ],
   },
 };
@@ -81,21 +75,11 @@ export default function Layout({ role }) {
   const navigate = useNavigate();
   const { t } = useLanguage();
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const config = NAV_CONFIG[role] || NAV_CONFIG.supplier;
+  const config = NAV_CONFIG[role] || NAV_CONFIG.agent;
 
-  const [profileName, setProfileName] = useState(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    getMyProfile().then(({ data }) => {
-      if (!cancelled && data?.name) setProfileName(data.name);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const displayName = profileName ?? "";
+  // The backend has no "get my profile" endpoint; login returns the name,
+  // and auth.js keeps it for the session.
+  const displayName = getStoredUser()?.name ?? "";
   const initials = displayName
     ? displayName
         .split(" ")
@@ -107,6 +91,8 @@ export default function Layout({ role }) {
     : "";
 
   const handleLogout = () => {
+    // clear the stored tokens too — navigating away alone left the session valid
+    logout();
     navigate("/login");
   };
 

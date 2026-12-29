@@ -9,9 +9,8 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
-import Topbar from "./Topbar";
-import { getBuyers } from "../handlers/buyer";
-import { getSuppliers } from "../handlers/supplier";
+import DemoDataNotice from "../common/DemoDataNotice";
+import { getDemoBuyersSuppliers } from "../data/demoAdminData";
 
 /**
  * AdminBuyersSuppliers.jsx
@@ -25,15 +24,7 @@ import { getSuppliers } from "../handlers/supplier";
  * Fraunces for display type, Inter for body, Noto Nastaliq Urdu when RTL,
  * forest/gold palette via inline style, useLanguage()/t() for copy.
  *
- * Expects:
- *   getBuyers()     from ../handlers/buyer.js
- *   getSuppliers()  from ../handlers/supplier.js
- * Each should resolve to an array of records shaped roughly like:
- *   { id, name, phone, city, is_active, outstanding_balance }
- * Neither is named explicitly for Admin use in the V2 spec — buyer.js and
- * supplier.js are listed as new agent-facing handlers — so this assumes
- * they (or an admin-scoped equivalent) can also be called read-only here.
- * Swap in a dedicated admin handler if the real API separates the two.
+ * Uses local preview data until admin-scoped party report endpoints exist.
  */
 
 const COLORS = {
@@ -167,10 +158,10 @@ export default function AdminBuyersSuppliers() {
     async function load() {
       setStatus("loading");
       try {
-        const [buyersRes, suppliersRes] = await Promise.all([getBuyers(), getSuppliers()]);
+        const { buyers: buyersRes, suppliers: suppliersRes } = getDemoBuyersSuppliers();
         if (cancelled) return;
-        setBuyers(buyersRes ?? []);
-        setSuppliers(suppliersRes ?? []);
+        setBuyers(buyersRes);
+        setSuppliers(suppliersRes);
         setStatus("ready");
       } catch (err) {
         if (cancelled) return;
@@ -215,9 +206,8 @@ export default function AdminBuyersSuppliers() {
         .font-urdu { font-family: 'Noto Nastaliq Urdu', serif; }
       `}</style>
 
-      <Topbar />
-
       <div dir={isRTL ? "rtl" : "ltr"} className="flex-1 w-full font-body px-6 sm:px-12 py-10">
+        <DemoDataNotice />
         <header className="pb-5 mb-6 border-b" style={{ borderColor: COLORS.border }}>
           <h1 className={`text-3xl mb-1 ${isRTL ? "font-urdu" : "font-display"}`} style={{ color: COLORS.ink }}>
             {t("admin.buyersSuppliers.title")}

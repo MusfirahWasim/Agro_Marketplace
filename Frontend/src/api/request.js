@@ -17,3 +17,34 @@ export async function request(promise) {
     return { data: null, error: message };
   }
 }
+
+function normalizeError(error) {
+  if (!error) return error;
+  if (typeof error === "string") return error;
+
+  const detail = error.detail ?? error;
+  if (typeof detail === "string") return detail;
+
+  if (Array.isArray(detail)) {
+    return (
+      detail
+        .map((item) => {
+          const field = Array.isArray(item?.loc) ? item.loc.at(-1) : item?.loc;
+          return item?.msg ? (field ? `${field}: ${item.msg}` : item.msg) : null;
+        })
+        .filter(Boolean)
+        .join("; ") || "Request failed validation."
+    );
+  }
+
+  if (typeof detail === "object" && typeof detail.msg === "string") {
+    return detail.msg;
+  }
+
+  return "Something went wrong. Please try again.";
+}
+
+export async function requestSafe(promise) {
+  const { data, error } = await request(promise);
+  return { data, error: normalizeError(error) };
+}

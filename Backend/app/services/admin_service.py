@@ -24,17 +24,18 @@ async def get_dashboard_stats(db: AsyncSession) -> dict:
 
     active_agents_result = await db.execute(
         select(func.count(User.user_id)).where(
-            User.role == "COMMISSION_AGENT", User.active_status == True  # noqa: E712
+            User.role == "COMMISSION_AGENT",
+            User.active_status == True,  # noqa: E712
+            User.is_approved == True,  # noqa: E712
         )
     )
     active_agents = active_agents_result.scalar_one()
 
-    # Doubles as the dashboard notification badge (option 1 from our
-    # earlier decision — no persisted notifications table, just a
-    # live count computed on read).
+    # Doubles as the dashboard notification badge; suspended agents are
+    # excluded because approval is tracked separately from active status.
     pending_agents_result = await db.execute(
         select(func.count(User.user_id)).where(
-            User.role == "COMMISSION_AGENT", User.active_status == False  # noqa: E712
+            User.role == "COMMISSION_AGENT", User.is_approved == False  # noqa: E712
         )
     )
     pending_agents = pending_agents_result.scalar_one()
@@ -80,7 +81,7 @@ async def list_pending_agents(db: AsyncSession) -> list[User]:
     """AdminAgents.jsx — agents awaiting approval."""
     result = await db.execute(
         select(User).where(
-            User.role == "COMMISSION_AGENT", User.active_status == False  # noqa: E712
+            User.role == "COMMISSION_AGENT", User.is_approved == False  # noqa: E712
         )
     )
     return result.scalars().all()
@@ -94,9 +95,8 @@ async def list_agents(db: AsyncSession) -> list[User]:
 
 async def approve_agent(db: AsyncSession, user_id: int) -> User:
     """
-    Flips active_status True. The agent's CommissionAgent profile and
-    ledger Account already exist from signup (see auth_service.py) —
-    approval is purely the login gate, nothing else to create here.
+    Marks the agent approved and active. The agent's CommissionAgent
+    profile and ledger Account already exist from signup (see auth_service.py).
     """
     result = await db.execute(
         select(User).where(User.user_id == user_id, User.role == "COMMISSION_AGENT")
@@ -105,6 +105,7 @@ async def approve_agent(db: AsyncSession, user_id: int) -> User:
     if not user:
         raise HTTPException(status_code=404, detail="Agent not found")
 
+    user.is_approved = True
     user.active_status = True
     await db.commit()
     await db.refresh(user)
@@ -113,11 +114,8 @@ async def approve_agent(db: AsyncSession, user_id: int) -> User:
 
 async def reject_agent(db: AsyncSession, user_id: int) -> None:
     """
-    Design decision: since active_status can't distinguish "pending"
-    from "rejected" (no separate field, per project decision), a
-    rejected signup is deleted outright rather than left inactive
-    forever indistinguishable from a fresh pending signup. Cascades to
-    the linked CommissionAgent row (see User.commission_agent's
+    A rejected signup is deleted outright rather than left pending.
+    Cascades to the linked CommissionAgent row (see User.commission_agent's
     cascade="all, delete-orphan"). Worth confirming this is the
     intended behavior for "reject" versus, say, keeping a record.
     """
@@ -127,7 +125,7 @@ async def reject_agent(db: AsyncSession, user_id: int) -> None:
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="Agent not found")
-    if user.active_status:
+    if user.is_approved:
         raise HTTPException(status_code=400, detail="Cannot reject an already-approved agent")
 
     await db.delete(user)
@@ -135,13 +133,15 @@ async def reject_agent(db: AsyncSession, user_id: int) -> None:
 
 
 async def set_agent_active_status(db: AsyncSession, user_id: int, active: bool) -> User:
-    """Suspend/reinstate an already-approved agent (distinct from reject_agent)."""
+    """Suspend/reinstate an approved agent (distinct from signup approval)."""
     result = await db.execute(
         select(User).where(User.user_id == user_id, User.role == "COMMISSION_AGENT")
     )
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="Agent not found")
+    if not user.is_approved:
+        raise HTTPException(status_code=400, detail="Agent must be approved first")
 
     user.active_status = active
     await db.commit()

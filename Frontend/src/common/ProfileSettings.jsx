@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { Camera, Save, Lock, Loader2 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
-import { getMyProfile, updateMyProfile, changeMyPassword } from "../handlers/party";
+import { loadDemoProfile, saveDemoProfile } from "../data/demoProfile";
 
 const COLORS = {
   forest: "#1e4620",
@@ -15,27 +15,13 @@ const COLORS = {
   border: "#d9ddce",
 };
 
-// party_type code (as returned by the API) -> the key used in
-// common.roles.* for display. There's no "admin" self-service profile
-// route today, but mapped anyway so this never silently breaks if one
-// gets added later.
-const PARTY_TYPE_TO_ROLE_KEY = {
-  S: "common.roles.supplier",
-  CA: "common.roles.agent",
-  B: "common.roles.buyer",
-  A: "common.roles.admin",
+const ROLE_TO_LABEL_KEY = {
+  COMMISSION_AGENT: "common.roles.agent",
+  ADMIN: "common.roles.admin",
 };
 
-export default function ProfileSettings({ role }) {
+export default function ProfileSettings() {
   const { t } = useLanguage();
-
-  // `role` prop (from the route, e.g. <ProfileSettings role="supplier" />)
-  // is only used as a loading-state hint before real data arrives.
-  // Once the real profile loads, everything displayed uses the ACTUAL
-  // party_type from the API — not this prop — same reasoning as the
-  // LoginPage fix: trust the backend's answer, not a value that could
-  // be stale or mismatched (nothing currently guards these routes by
-  // real role, since ProtectedRoute was deferred).
 
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -49,92 +35,45 @@ export default function ProfileSettings({ role }) {
     shipping_address: "",
   });
 
-  const [passwords, setPasswords] = useState({ current: "", next: "", confirm: "" });
-
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
-  const [changingPassword, setChangingPassword] = useState(false);
-  const [passwordError, setPasswordError] = useState(null);
-  const [passwordSuccess, setPasswordSuccess] = useState(false);
-
   useEffect(() => {
-    let cancelled = false;
-
-    async function load() {
+    try {
       setLoading(true);
       setLoadError(null);
-      const { data, error } = await getMyProfile();
-      if (cancelled) return;
-
-      if (error) {
-        setLoadError(error);
-      } else {
-        setProfile(data);
-        setForm({
-          name: data.name || "",
-          email: data.email || "",
-          phone: data.phone || "",
-          billing_address: data.billing_address || "",
-          shipping_address: data.shipping_address || "",
-        });
-      }
+      const data = loadDemoProfile();
+      setProfile(data);
+      setForm({
+        name: data.name || "",
+        email: data.email || "",
+        phone: data.phone || "",
+        billing_address: data.billing_address || "",
+        shipping_address: data.shipping_address || "",
+      });
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : String(error));
+    } finally {
       setLoading(false);
     }
-
-    load();
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
-  async function handleSave(e) {
+  function handleSave(e) {
     e.preventDefault();
     setSaveError(null);
     setSaveSuccess(false);
     setSaving(true);
 
-    const { data, error } = await updateMyProfile(form);
-    setSaving(false);
-
-    if (error) {
-      setSaveError(error);
-      return;
+    try {
+      const data = saveDemoProfile({ ...profile, ...form });
+      setProfile(data);
+      setSaveSuccess(true);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
-
-    setProfile(data);
-    setSaveSuccess(true);
-  }
-
-  async function handlePasswordSave(e) {
-    e.preventDefault();
-    setPasswordError(null);
-    setPasswordSuccess(false);
-
-    if (passwords.next.length < 8) {
-      setPasswordError("New password must be at least 8 characters.");
-      return;
-    }
-    if (passwords.next !== passwords.confirm) {
-      setPasswordError("New password and confirmation do not match.");
-      return;
-    }
-
-    setChangingPassword(true);
-    const { error } = await changeMyPassword({
-      current_password: passwords.current,
-      new_password: passwords.next,
-    });
-    setChangingPassword(false);
-
-    if (error) {
-      setPasswordError(error);
-      return;
-    }
-
-    setPasswords({ current: "", next: "", confirm: "" });
-    setPasswordSuccess(true);
   }
 
   const initials = (form.name || "")
@@ -144,7 +83,7 @@ export default function ProfileSettings({ role }) {
     .slice(0, 2)
     .join("");
 
-  const roleLabel = profile ? t(PARTY_TYPE_TO_ROLE_KEY[profile.party_type] || "") : "";
+  const roleLabel = profile ? t(ROLE_TO_LABEL_KEY[profile.role] || "") : "";
 
   const memberSince = profile?.created_at
     ? new Date(profile.created_at).toLocaleDateString(undefined, {
@@ -197,6 +136,13 @@ export default function ProfileSettings({ role }) {
         <p className="text-sm mt-1" style={{ color: COLORS.sub }}>
           {t("profile.subtitle")}
         </p>
+      </div>
+      <div
+        role="status"
+        className="mb-6 rounded-lg px-4 py-3 text-sm"
+        style={{ backgroundColor: "#fdf3de", color: "#8a6413" }}
+      >
+        {t("profile.demoNotice")}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -318,7 +264,7 @@ export default function ProfileSettings({ role }) {
             )}
             {saveSuccess && (
               <div className="text-sm rounded-lg px-3 py-2 mt-4" style={{ backgroundColor: "#eaf1e4", color: COLORS.leaf }}>
-                Profile updated successfully.
+                {t("profile.demoSaveSuccess")}
               </div>
             )}
 
@@ -333,9 +279,7 @@ export default function ProfileSettings({ role }) {
             </button>
           </form>
 
-          {/* password */}
-          <form
-            onSubmit={handlePasswordSave}
+          <section
             className="rounded-xl border p-6"
             style={{ backgroundColor: "white", borderColor: COLORS.greige }}
           >
@@ -346,69 +290,10 @@ export default function ProfileSettings({ role }) {
               </h2>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="text-xs font-medium mb-1.5 block" style={{ color: "#4a5240" }}>
-                  {t("profile.currentPassword")}
-                </label>
-                <input
-                  type="password"
-                  value={passwords.current}
-                  onChange={(e) => setPasswords({ ...passwords, current: e.target.value })}
-                  placeholder="••••••••"
-                  className="w-full px-3 py-2.5 rounded-lg border text-sm outline-none"
-                  style={{ borderColor: COLORS.border }}
-                />
-              </div>
-              <div>
-                <label className="text-xs font-medium mb-1.5 block" style={{ color: "#4a5240" }}>
-                  {t("profile.newPassword")}
-                </label>
-                <input
-                  type="password"
-                  value={passwords.next}
-                  onChange={(e) => setPasswords({ ...passwords, next: e.target.value })}
-                  placeholder="••••••••"
-                  className="w-full px-3 py-2.5 rounded-lg border text-sm outline-none"
-                  style={{ borderColor: COLORS.border }}
-                />
-              </div>
-              <div>
-                <label className="text-xs font-medium mb-1.5 block" style={{ color: "#4a5240" }}>
-                  {t("profile.confirmNewPassword")}
-                </label>
-                <input
-                  type="password"
-                  value={passwords.confirm}
-                  onChange={(e) => setPasswords({ ...passwords, confirm: e.target.value })}
-                  placeholder="••••••••"
-                  className="w-full px-3 py-2.5 rounded-lg border text-sm outline-none"
-                  style={{ borderColor: COLORS.border }}
-                />
-              </div>
-            </div>
-
-            {passwordError && (
-              <div className="text-sm rounded-lg px-3 py-2 mt-4" style={{ backgroundColor: "#faeaea", color: "#b5544a" }}>
-                {passwordError}
-              </div>
-            )}
-            {passwordSuccess && (
-              <div className="text-sm rounded-lg px-3 py-2 mt-4" style={{ backgroundColor: "#eaf1e4", color: COLORS.leaf }}>
-                Password updated successfully.
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={changingPassword}
-              className="px-4 py-2.5 rounded-lg text-sm font-medium mt-6 disabled:opacity-70 flex items-center gap-2"
-              style={{ backgroundColor: COLORS.forest, color: "white" }}
-            >
-              {changingPassword && <Loader2 size={16} className="animate-spin" />}
-              {t("profile.updatePassword")}
-            </button>
-          </form>
+            <p className="text-sm" style={{ color: COLORS.sub }}>
+              {t("profile.demoPasswordUnavailable")}
+            </p>
+          </section>
         </div>
 
         {/* side info card */}

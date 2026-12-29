@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   SlidersHorizontal,
@@ -8,6 +8,9 @@ import {
   ArrowDownCircle,
   ArrowUpCircle,
 } from "lucide-react";
+import { listReceipts } from "../handlers/receipt";
+import { listPayments } from "../handlers/payment";
+import { getAccountTransactions } from "../handlers/account";
 
 /**
  * AgentReceipts.jsx
@@ -17,56 +20,22 @@ import {
  * Read-only screen: receipts aren't edited, only viewed/printed.
  */
 
-const MOCK_RECEIPTS = [
-  {
-    receipt_id: "RCT-5001",
-    direction: "in",
-    party_name: "Rashid Traders",
-    amount: 40000,
-    method: "cash",
-    date: "2026-08-30",
-    balance_after: 44500,
-  },
-  {
-    receipt_id: "RCT-5000",
-    direction: "out",
-    party_name: "Iqbal Farms",
-    amount: 60000,
-    method: "card",
-    date: "2026-08-29",
-    balance_after: 58000,
-  },
-  {
-    receipt_id: "RCT-4998",
-    direction: "in",
-    party_name: "Ali Wholesale Mart",
-    amount: 25000,
-    method: "cash",
-    date: "2026-08-27",
-    balance_after: 127300,
-  },
-  {
-    receipt_id: "RCT-4995",
-    direction: "out",
-    party_name: "Chishti Estates",
-    amount: 30000,
-    method: "other",
-    date: "2026-08-25",
-    balance_after: 16200,
-  },
-  {
-    receipt_id: "RCT-4990",
-    direction: "in",
-    party_name: "Rashid Traders",
-    amount: 30000,
-    method: "cash",
-    date: "2026-08-18",
-    balance_after: 84500,
-  },
-];
-
 const FILTERS = ["all", "in", "out"];
 const FILTER_LABEL = { all: "All receipts", in: "From buyers", out: "To suppliers" };
+
+// API receipt (+ its payment, for method/account) -> the shape this page renders.
+function toRow(r, pay) {
+  return {
+    receipt_id: r.receipt_number,
+    payment_id: r.payment_id,
+    account_id: pay ? pay.account_id : null,
+    direction: r.owner_type === "buyer" ? "in" : "out",
+    party_name: r.owner_name || "—",
+    amount: Number(r.amount),
+    method: pay ? String(pay.payment_method).replace("_", " ") : "—",
+    date: String(r.issued_at).slice(0, 10),
+  };
+}
 
 function currency(n) {
   return `Rs ${Number(n).toLocaleString()}`;
@@ -96,9 +65,79 @@ export default function AgentReceipts() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState(null);
+  const [receipts, setReceipts] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  // balance is stored with the payment it belongs to, so a stale value from
+  // a previously opened receipt is never shown for a new one
+  const [balanceInfo, setBalanceInfo] = useState({ paymentId: null, value: null });
+  const balanceAfter =
+    selected && balanceInfo.paymentId === selected.payment_id
+      ? balanceInfo.value
+      : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      setLoading(true);
+      const [recRes, payRes] = await Promise.all([listReceipts(), listPayments()]);
+      if (cancelled) return;
+      if (recRes.error) {
+        setLoadError(recRes.error);
+        setLoading(false);
+        return;
+      }
+      const payById = {};
+      for (const p of payRes.data || []) payById[p.payment_id] = p;
+      const rows = [...recRes.data]
+        .sort((a, b) => new Date(b.issued_at) - new Date(a.issued_at))
+        .map((r) => toRow(r, payById[r.payment_id]));
+      setReceipts(rows);
+      setLoadError(
+        payRes.error ? "Payment method couldn't be loaded and is shown as —." : null
+      );
+      setLoading(false);
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // "Balance after this transaction" isn't on the receipt — it's looked up
+  // from the account's ledger when a receipt is opened. A payment's ledger
+  // rows are identified by their "Payment #<id> ..." description (buyer
+  // payments are split across sales, so there's no single reference id).
+  useEffect(() => {
+    if (!selected || !selected.account_id) return;
+    let cancelled = false;
+    getAccountTransactions(selected.account_id).then(({ data }) => {
+      if (cancelled || !data) return;
+      const rows = data.filter(
+        (t) =>
+          t.transaction_type === "payment" &&
+          String(t.description).startsWith(`Payment #${selected.payment_id} `)
+      );
+      if (rows.length === 0) return;
+      const last = rows.reduce((a, b) => (b.transaction_id > a.transaction_id ? b : a));
+      const bal = Number(last.running_balance);
+      // supplier balances are stored negative (owed to them) — show magnitude
+      setBalanceInfo({
+        paymentId: selected.payment_id,
+        value: selected.direction === "out" ? Math.abs(bal) : bal,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected]);
+
+  const [weekStart] = useState(() =>
+    new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+  );
 
   const filtered = useMemo(() => {
-    return MOCK_RECEIPTS.filter((r) => {
+    return receipts.filter((r) => {
       const q = query.trim().toLowerCase();
       const matchesQuery =
         !q ||
@@ -107,19 +146,19 @@ export default function AgentReceipts() {
       const matchesFilter = filter === "all" || r.direction === filter;
       return matchesQuery && matchesFilter;
     });
-  }, [query, filter]);
+  }, [receipts, query, filter]);
 
   const totals = useMemo(() => {
-    const inTotal = MOCK_RECEIPTS.filter((r) => r.direction === "in").reduce(
+    const inTotal = receipts.filter((r) => r.direction === "in").reduce(
       (s, r) => s + r.amount,
       0
     );
-    const outTotal = MOCK_RECEIPTS.filter((r) => r.direction === "out").reduce(
+    const outTotal = receipts.filter((r) => r.direction === "out").reduce(
       (s, r) => s + r.amount,
       0
     );
     return { inTotal, outTotal };
-  }, []);
+  }, [receipts]);
 
   return (
     <div className="min-h-full cw-bg-faf8f3 pb-16">
@@ -172,6 +211,17 @@ export default function AgentReceipts() {
       </div>
 
       <div className="px-6 sm:px-8">
+        {loadError && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#faeaea", color: "#b5544a" }}
+          >
+            {loadError}
+          </div>
+        )}
+        {loading && (
+          <p className="mt-6 text-sm cw-text-5c6b57">Loading receipts…</p>
+        )}
         {/* Green spotlight — mirrors the dashboard's accent card style */}
         <div className="mt-6 rounded-2xl cw-bg-1e4620 p-6 text-white shadow-sm">
           <div className="flex items-center gap-2">
@@ -179,8 +229,19 @@ export default function AgentReceipts() {
             <h3 className="font-serif text-lg">This week's activity</h3>
           </div>
           <p className="mt-1 text-sm text-white/70">
-            {currency(totals.inTotal)} received, {currency(totals.outTotal)}{" "}
-            paid out across {MOCK_RECEIPTS.length} receipts.
+            {currency(
+              receipts
+                .filter((r) => r.date >= weekStart && r.direction === "in")
+                .reduce((sum, r) => sum + r.amount, 0)
+            )}{" "}
+            received,{" "}
+            {currency(
+              receipts
+                .filter((r) => r.date >= weekStart && r.direction === "out")
+                .reduce((sum, r) => sum + r.amount, 0)
+            )}{" "}
+            paid out across {receipts.filter((r) => r.date >= weekStart).length}{" "}
+            receipts in the last 7 days.
           </p>
           <button className="mt-4 w-full rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95 sm:w-auto">
             View all payments
@@ -191,7 +252,7 @@ export default function AgentReceipts() {
           <StatCard
             icon={Receipt}
             label="Total receipts"
-            value={MOCK_RECEIPTS.length}
+            value={receipts.length}
             tone="green"
           />
           <StatCard
@@ -209,7 +270,7 @@ export default function AgentReceipts() {
           <StatCard
             icon={Receipt}
             label="This week"
-            value={MOCK_RECEIPTS.filter((r) => r.date >= "2026-08-25").length}
+            value={receipts.filter((r) => r.date >= weekStart).length}
             tone="light"
           />
         </div>
@@ -288,7 +349,7 @@ export default function AgentReceipts() {
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 && (
+              {!loading && filtered.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-5 py-10 text-center">
                     <EmptyRow />
@@ -330,7 +391,7 @@ export default function AgentReceipts() {
               <div className="mt-2 text-xs cw-text-8a9a86">{r.date}</div>
             </button>
           ))}
-          {filtered.length === 0 && (
+          {!loading && filtered.length === 0 && (
             <div className="rounded-2xl bg-white p-8 shadow-sm cw-ring-1e4620-8">
               <EmptyRow />
             </div>
@@ -380,7 +441,7 @@ export default function AgentReceipts() {
               </div>
               <div className="flex items-center justify-between text-xs cw-text-8a9a86">
                 <span>Balance after this transaction</span>
-                <span>{currency(selected.balance_after)}</span>
+                <span>{balanceAfter === null ? "—" : currency(balanceAfter)}</span>
               </div>
 
               <button className="mt-2 flex w-full items-center justify-center gap-2 rounded-full cw-bg-1e4620 px-5 py-2.5 text-sm font-semibold text-white hover:brightness-110">

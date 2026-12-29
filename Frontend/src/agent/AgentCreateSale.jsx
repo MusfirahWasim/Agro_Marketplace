@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   ShoppingCart,
@@ -11,6 +11,10 @@ import {
   CheckCircle2,
   Wheat,
 } from "lucide-react";
+import { listBuyers } from "../handlers/buyer";
+import { listAvailableConsignments } from "../handlers/consignment";
+import { createSale } from "../handlers/sale";
+import { getBuyerAccount } from "../handlers/account";
 
 /**
  * AgentCreateSale.jsx
@@ -25,48 +29,23 @@ import {
  *   accounts/transactions (buyer debited, ledger updated)
  */
 
-const MOCK_BUYERS = [
-  { buyer_id: 301, name: "Rashid Traders" },
-  { buyer_id: 302, name: "Fatima Provision Store" },
-  { buyer_id: 303, name: "Ali Wholesale Mart" },
-];
-
-const MOCK_STOCK = [
-  {
-    consigned_id: 1042,
-    item_name: "Basmati Rice",
-    unit: "bag",
-    supplier_name: "Iqbal Farms",
-    quantity_remaining: 90,
-    suggested_rate: 285,
-  },
-  {
-    consigned_id: 1038,
-    item_name: "Wheat",
-    unit: "ton",
-    supplier_name: "Chishti Estates",
-    quantity_remaining: 48,
-    suggested_rate: 6100,
-  },
-  {
-    consigned_id: 1035,
-    item_name: "Tomato",
-    unit: "crate",
-    supplier_name: "Green Valley Growers",
-    quantity_remaining: 140,
-    suggested_rate: 90,
-  },
-  {
-    consigned_id: 1041,
-    item_name: "Red Onion",
-    unit: "crate",
-    supplier_name: "Nazir Produce Co.",
-    quantity_remaining: 0,
-    suggested_rate: 110,
-  },
-];
-
-const COMMISSION_RATE = 5; // percent, agent's standard rate
+// API consignment -> the lot shape this page renders. The selling rate and
+// commission rate are fixed on the consignment; the server uses those, never
+// a client-supplied value. Decimals arrive as strings.
+function toLot(c) {
+  const sold = Number(c.quantity_sold) || 0;
+  return {
+    consigned_id: c.consignment_id,
+    item_name: c.product_name,
+    unit: c.unit,
+    supplier_name: c.supplier_name,
+    quantity_remaining: Number(
+      c.quantity_remaining ?? Number(c.quantity_consigned) - sold
+    ),
+    suggested_rate: Number(c.selling_price_per_unit),
+    commission_rate: Number(c.commission_rate),
+  };
+}
 
 function currency(n) {
   return `Rs ${Number(n).toLocaleString(undefined, {
@@ -80,28 +59,85 @@ export default function AgentCreateSale() {
   const [stockQuery, setStockQuery] = useState("");
   const [cart, setCart] = useState([]); // { consigned_id, item_name, unit, quantity, rate, available }
   const [paymentTerm, setPaymentTerm] = useState("credit");
-  const [success, setSuccess] = useState(false);
+  const [success, setSuccess] = useState(null); // the last sale created
 
-  const buyer = MOCK_BUYERS.find((b) => b.buyer_id === Number(buyerId));
+  const [buyers, setBuyers] = useState([]);
+  const [stock, setStock] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState(null);
+  const [accountInfo, setAccountInfo] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      const [buyersRes, stockRes] = await Promise.all([
+        listBuyers({ limit: 500 }),
+        listAvailableConsignments(),
+      ]);
+      if (cancelled) return;
+      const problems = [];
+      if (buyersRes.error) problems.push(buyersRes.error);
+      else setBuyers(buyersRes.data.filter((b) => b.active_status));
+      if (stockRes.error) problems.push(stockRes.error);
+      else setStock(stockRes.data.map(toLot));
+      setLoadError(problems.length ? problems.join(" · ") : null);
+      setLoading(false);
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // stock quantities change after every sale (and after a rejected one, if
+  // someone else sold from the same lot) — pull fresh numbers
+  async function refreshStock() {
+    const res = await listAvailableConsignments();
+    if (res.data) setStock(res.data.map(toLot));
+  }
+
+  // the selected buyer's current balance, for the credit-limit warning
+  useEffect(() => {
+    if (!buyerId) return;
+    let cancelled = false;
+    getBuyerAccount(Number(buyerId)).then(({ data }) => {
+      if (cancelled || !data) return;
+      setAccountInfo({
+        buyerId: Number(buyerId),
+        owed: Math.max(0, Number(data.current_balance)),
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [buyerId]);
+
+  const buyer = buyers.find((b) => b.buyer_id === Number(buyerId));
+  const account =
+    accountInfo && accountInfo.buyerId === Number(buyerId) ? accountInfo : null;
+  const creditLimit = buyer ? Number(buyer.credit_limit) || 0 : 0;
 
   const filteredBuyers = useMemo(() => {
     const q = buyerQuery.trim().toLowerCase();
-    if (!q) return MOCK_BUYERS;
-    return MOCK_BUYERS.filter((b) => b.name.toLowerCase().includes(q));
-  }, [buyerQuery]);
+    if (!q) return buyers;
+    return buyers.filter((b) => b.name.toLowerCase().includes(q));
+  }, [buyers, buyerQuery]);
 
   const filteredStock = useMemo(() => {
     const q = stockQuery.trim().toLowerCase();
-    return MOCK_STOCK.filter(
+    return stock.filter(
       (s) =>
         s.quantity_remaining > 0 &&
         (!q ||
           s.item_name.toLowerCase().includes(q) ||
           s.supplier_name.toLowerCase().includes(q))
     );
-  }, [stockQuery]);
+  }, [stock, stockQuery]);
 
   function addToCart(lot) {
+    setSuccess(null);
     setCart((prev) => {
       const existing = prev.find((c) => c.consigned_id === lot.consigned_id);
       if (existing) return prev;
@@ -114,31 +150,30 @@ export default function AgentCreateSale() {
           quantity: 1,
           rate: lot.suggested_rate,
           available: lot.quantity_remaining,
+          commission_rate: lot.commission_rate,
         },
       ];
     });
   }
 
+  // quantities can be fractional (e.g. 2.5 ton) — the server accepts up to
+  // 3 decimals. +/- step by 1 and stay within (0, available].
   function updateQty(id, delta) {
     setCart((prev) =>
-      prev.map((c) =>
-        c.consigned_id === id
-          ? {
-              ...c,
-              quantity: Math.max(
-                1,
-                Math.min(c.available, c.quantity + delta)
-              ),
-            }
-          : c
-      )
+      prev.map((c) => {
+        if (c.consigned_id !== id) return c;
+        const next = Math.round((c.quantity + delta) * 1000) / 1000;
+        if (next <= 0) return c;
+        return { ...c, quantity: Math.min(c.available, next) };
+      })
     );
   }
 
-  function updateRate(id, rate) {
+  function setQty(id, value) {
+    const n = Number(value);
     setCart((prev) =>
       prev.map((c) =>
-        c.consigned_id === id ? { ...c, rate: Number(rate) || 0 } : c
+        c.consigned_id === id ? { ...c, quantity: Number.isFinite(n) ? n : 0 } : c
       )
     );
   }
@@ -147,17 +182,44 @@ export default function AgentCreateSale() {
     setCart((prev) => prev.filter((c) => c.consigned_id !== id));
   }
 
-  const subtotal = cart.reduce((s, c) => s + c.quantity * c.rate, 0);
-  const commission = Math.round((subtotal * COMMISSION_RATE) / 100);
+  const subtotal = cart.reduce((sum, c) => sum + c.quantity * c.rate, 0);
+  // commission is per consignment (each lot has its own rate). It is NOT
+  // added to the buyer's total — it comes out of the supplier settlement.
+  const commission = Math.round(
+    cart.reduce((sum, c) => sum + (c.quantity * c.rate * c.commission_rate) / 100, 0)
+  );
+  const owed = account ? account.owed : 0;
+  const overLimit =
+    paymentTerm === "credit" && Boolean(account) && owed + subtotal > creditLimit;
+  const qtyProblem = cart.some((c) => !(c.quantity > 0) || c.quantity > c.available);
+  const canSubmit = Boolean(buyer) && cart.length > 0 && !qtyProblem && !submitting;
 
-  function submitSale() {
-    if (!buyer || cart.length === 0) return;
-    setSuccess(true);
-    setTimeout(() => {
-      setCart([]);
-      setBuyerId("");
-      setSuccess(false);
-    }, 1800);
+  async function submitSale() {
+    if (!canSubmit) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    const { data, error } = await createSale({
+      buyer_id: buyer.buyer_id,
+      payment_term: paymentTerm,
+      items: cart.map((c) => ({
+        consignment_id: c.consigned_id,
+        quantity: Number(c.quantity.toFixed(3)),
+      })),
+    });
+    setSubmitting(false);
+    if (error) {
+      setSubmitError(error);
+      refreshStock();
+      return;
+    }
+    setSuccess({
+      sale_id: data.sale_id,
+      total_amount: Number(data.total_amount),
+      payment_term: data.payment_term,
+    });
+    setCart([]);
+    setBuyerId("");
+    refreshStock();
   }
 
   return (
@@ -211,6 +273,22 @@ export default function AgentCreateSale() {
         </p>
       </div>
 
+      {(loadError || loading) && (
+        <div className="px-6 sm:px-8">
+        {loadError && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#faeaea", color: "#b5544a" }}
+          >
+            {loadError}
+          </div>
+        )}
+        {loading && (
+          <p className="mt-6 text-sm cw-text-5c6b57">Loading buyers and stock…</p>
+        )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-6 px-6 py-6 sm:px-8 lg:grid-cols-[1fr_380px]">
         {/* Left: buyer + stock picker */}
         <div className="space-y-6">
@@ -228,6 +306,8 @@ export default function AgentCreateSale() {
                   </div>
                   <div className="text-xs cw-text-8a9a86">
                     #{buyer.buyer_id}
+                    {account &&
+                      ` · Owes ${currency(owed)} · Limit ${currency(creditLimit)}`}
                   </div>
                 </div>
                 <button
@@ -252,7 +332,10 @@ export default function AgentCreateSale() {
                   {filteredBuyers.map((b) => (
                     <button
                       key={b.buyer_id}
-                      onClick={() => setBuyerId(String(b.buyer_id))}
+                      onClick={() => {
+                        setSuccess(null);
+                        setBuyerId(String(b.buyer_id));
+                      }}
                       className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm cw-text-3d4a3a cw-hoverbg-faf8f3"
                     >
                       {b.name}
@@ -261,7 +344,7 @@ export default function AgentCreateSale() {
                       </span>
                     </button>
                   ))}
-                  {filteredBuyers.length === 0 && (
+                  {!loading && filteredBuyers.length === 0 && (
                     <p className="px-3 py-2 text-sm cw-text-8a9a86">
                       No buyer found.
                     </p>
@@ -322,7 +405,7 @@ export default function AgentCreateSale() {
                   </div>
                 );
               })}
-              {filteredStock.length === 0 && (
+              {!loading && filteredStock.length === 0 && (
                 <p className="col-span-full py-6 text-center text-sm cw-text-8a9a86">
                   No matching stock available.
                 </p>
@@ -369,9 +452,15 @@ export default function AgentCreateSale() {
                       >
                         <Minus className="h-3 w-3" />
                       </button>
-                      <span className="w-10 text-center text-sm">
-                        {c.quantity}
-                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.001"
+                        value={c.quantity}
+                        onChange={(e) => setQty(c.consigned_id, e.target.value)}
+                        className="w-16 rounded-lg border cw-border-1e4620-15 bg-white px-1 py-1 text-center text-sm"
+                        aria-label="Quantity"
+                      />
                       <button
                         onClick={() => updateQty(c.consigned_id, 1)}
                         className="rounded-full bg-white p-1 cw-ring-1e4620-15"
@@ -382,16 +471,8 @@ export default function AgentCreateSale() {
                         {c.unit}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1">
-                      <span className="text-xs cw-text-8a9a86">Rs</span>
-                      <input
-                        type="number"
-                        value={c.rate}
-                        onChange={(e) =>
-                          updateRate(c.consigned_id, e.target.value)
-                        }
-                        className="w-20 rounded-lg border cw-border-1e4620-15 bg-white px-2 py-1 text-right text-sm"
-                      />
+                    <div className="text-xs cw-text-5c6b57">
+                      {currency(c.rate)}/{c.unit}
                     </div>
                   </div>
                   <div className="mt-1 text-right text-xs cw-text-5c6b57">
@@ -432,6 +513,32 @@ export default function AgentCreateSale() {
             </div>
           </div>
 
+          {overLimit && (
+            <div
+              className="mt-4 rounded-xl px-3 py-2 text-xs font-medium"
+              style={{ background: "#fdf3dc", color: "#8a5a10" }}
+            >
+              On credit this takes {buyer.name} to {currency(owed + subtotal)}, above
+              their {currency(creditLimit)} limit. You can still confirm.
+            </div>
+          )}
+          {qtyProblem && (
+            <div
+              className="mt-4 rounded-xl px-3 py-2 text-xs font-medium"
+              style={{ background: "#faeaea", color: "#b5544a" }}
+            >
+              Each quantity must be above 0 and within the stock available.
+            </div>
+          )}
+          {submitError && (
+            <div
+              className="mt-4 rounded-xl px-3 py-2 text-xs font-medium"
+              style={{ background: "#faeaea", color: "#b5544a" }}
+            >
+              {submitError}
+            </div>
+          )}
+
           <div className="mt-5 rounded-2xl cw-bg-1e4620 p-4 text-white">
             <div className="space-y-2 text-sm">
               <div className="flex justify-between text-white/70">
@@ -439,7 +546,7 @@ export default function AgentCreateSale() {
                 <span>{currency(subtotal)}</span>
               </div>
               <div className="flex justify-between text-white/70">
-                <span>Commission ({COMMISSION_RATE}%)</span>
+                <span>Commission</span>
                 <span>{currency(commission)}</span>
               </div>
               <div className="flex justify-between border-t border-white/15 pt-2 font-serif text-lg">
@@ -449,22 +556,26 @@ export default function AgentCreateSale() {
             </div>
 
             <button
-              disabled={!buyer || cart.length === 0}
+              disabled={!canSubmit}
               onClick={submitSale}
               className={`mt-4 w-full rounded-full px-5 py-3 text-sm font-semibold transition-colors ${
-                !buyer || cart.length === 0
+                !canSubmit
                   ? "cursor-not-allowed bg-white/20 text-white/50"
                   : "cw-bg-f0b84c cw-text-3a2a06 hover:brightness-95"
               }`}
             >
-              {success ? "Sale recorded" : "Confirm sale"}
+              {submitting ? "Recording…" : "Confirm sale"}
             </button>
           </div>
 
           {success && (
             <div className="mt-3 flex items-center gap-2 rounded-xl cw-bg-2f6b34-10 px-3 py-2 text-xs font-medium cw-text-2f6b34">
               <CheckCircle2 className="h-4 w-4" />
-              Sale created, stock updated, receipt generated.
+              Sale #{success.sale_id} recorded for {currency(success.total_amount)}; stock
+              updated.{" "}
+              {success.payment_term === "cash"
+                ? "Cash sales aren't marked paid automatically — record the payment on the Payments page to issue the receipt."
+                : "Added to the buyer's balance."}
             </div>
           )}
         </div>

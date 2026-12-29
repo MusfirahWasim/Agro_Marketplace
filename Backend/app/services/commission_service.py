@@ -1,5 +1,5 @@
 from decimal import Decimal
-from typing import List
+from typing import Iterable, List
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from fastapi import HTTPException
@@ -7,9 +7,40 @@ from fastapi import HTTPException
 from app.models.commission import Commission
 from app.models.sale import Sale
 from app.models.sale_item import SaleItem
+from app.models.buyer import Buyer
 from app.models.consignment import Consignment
+from app.models.product import Product
+from app.models.supplier_supply import SupplierSupply
 from app.models.transaction import Transaction
 from app.services.account_service import get_account, record_transaction
+
+
+async def hydrate_commissions(
+    db: AsyncSession, commissions: Iterable[Commission]
+) -> List[Commission]:
+    """
+    Fills in the fields CommissionRead documents as "populated by the service
+    layer": sale_id, product_name and buyer_name. They come from the sale line
+    the commission was earned on. (payout_status is filled in by the router
+    via get_payout_status.) One extra query for the whole list.
+    """
+    commissions = list(commissions)
+    item_ids = {c.sale_item_id for c in commissions}
+    info = {}
+    if item_ids:
+        rows = await db.execute(
+            select(SaleItem.sale_item_id, SaleItem.sale_id, Product.name, Buyer.name)
+            .join(Sale, SaleItem.sale_id == Sale.sale_id)
+            .join(Buyer, Sale.buyer_id == Buyer.buyer_id)
+            .join(Consignment, SaleItem.consignment_id == Consignment.consignment_id)
+            .join(SupplierSupply, Consignment.supplier_supply_id == SupplierSupply.supplier_supply_id)
+            .join(Product, SupplierSupply.product_id == Product.product_id)
+            .where(SaleItem.sale_item_id.in_(item_ids))
+        )
+        info = {item_id: (sale_id, product, buyer) for item_id, sale_id, product, buyer in rows.all()}
+    for c in commissions:
+        c.sale_id, c.product_name, c.buyer_name = info.get(c.sale_item_id, (None, None, None))
+    return commissions
 
 
 async def get_commission(db: AsyncSession, commission_id: int) -> Commission:
@@ -17,7 +48,7 @@ async def get_commission(db: AsyncSession, commission_id: int) -> Commission:
     commission = result.scalar_one_or_none()
     if not commission:
         raise HTTPException(status_code=404, detail="Commission not found")
-    return commission
+    return (await hydrate_commissions(db, [commission]))[0]
 
 
 async def commission_exists_for_sale_item(db: AsyncSession, sale_item_id: int) -> bool:
@@ -156,10 +187,10 @@ async def get_payout_status(db: AsyncSession, commission: Commission) -> str:
 async def list_commissions_for_agent(db: AsyncSession, agent_id: int) -> List[Commission]:
     """AgentCommissions.jsx"""
     result = await db.execute(select(Commission).where(Commission.agent_id == agent_id))
-    return result.scalars().all()
+    return await hydrate_commissions(db, result.scalars().all())
 
 
 async def list_all_commissions(db: AsyncSession, skip: int = 0, limit: int = 100) -> List[Commission]:
     """AdminCommissionsOverview.jsx"""
     result = await db.execute(select(Commission).offset(skip).limit(limit))
-    return result.scalars().all()
+    return await hydrate_commissions(db, result.scalars().all())

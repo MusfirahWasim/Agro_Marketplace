@@ -1,34 +1,14 @@
 import { useState } from "react";
 import { Leaf, Mail, Lock, Eye, EyeOff, ArrowRight, Wheat, Loader2 } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useLanguage } from "../i18n/LanguageContext";
 import LanguageSelector from "../i18n/LanguageSelector";
 import Topbar from "./Topbar";
-import { login, logout } from "../handlers/auth";
+import { login } from "../handlers/auth";
 
-const ROLES = [
-  { key: "supplier", labelKey: "common.roles.supplier" },
-  { key: "agent", labelKey: "common.roles.agent" },
-  { key: "buyer", labelKey: "common.roles.buyer" },
-];
-
-// Maps the REAL party_type returned by the backend to a route.
+// Maps the REAL role returned by the backend to a route.
 const ROLE_ROUTES = {
-  S: "/supplier/dashboard",
-  CA: "/agent/dashboard",
-  B: "/buyer/marketplace",
-  A: "/admin/dashboard",
-};
-
-// The reverse — what party_type the selected tile REQUIRES. Login is
-// now rejected if the account's real role doesn't match the tile
-// clicked, even though the credentials are correct — a deliberate
-// product decision (not the more forgiving "auto-route to their real
-// dashboard regardless of tile" behavior this used to have).
-const ROLE_TO_PARTY_TYPE = {
-  supplier: "S",
-  agent: "CA",
-  buyer: "B",
+  COMMISSION_AGENT: "/agent/dashboard",
 };
 
 // Basic client-side format check — not exhaustive RFC 5322 validation,
@@ -48,13 +28,14 @@ const COLORS = {
 
 export default function LoginPage() {
   const { t, isRTL } = useLanguage();
-  const [role, setRole] = useState("supplier");
   const [showPassword, setShowPassword] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const navigate = useNavigate();
+  // e.g. set by the signup page: "account created, awaiting approval"
+  const notice = useLocation().state?.notice ?? null;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -81,21 +62,8 @@ export default function LoginPage() {
       return;
     }
 
-    if (data.party_type !== ROLE_TO_PARTY_TYPE[role]) {
-      // Credentials were correct — this IS a real account — but it's
-      // not the role selected on the tile. login() already stored
-      // tokens for this account as a side effect of the successful
-      // API call; clear them since we're refusing this login attempt.
-      logout();
-      const selectedRoleLabel = t(ROLES.find((r) => r.key === role)?.labelKey);
-      setError(`This account is not registered as a ${selectedRoleLabel}. Please select the correct role and try again.`);
-      return;
-    }
-
-    navigate(ROLE_ROUTES[data.party_type] || "/login");
+    navigate(ROLE_ROUTES[data.role] || "/login");
   };
-
-  const activeRoleLabel = t(ROLES.find((r) => r.key === role)?.labelKey);
 
   return (
     <div className="min-h-screen w-full flex flex-col" style={{ backgroundColor: COLORS.cream }}>
@@ -216,29 +184,14 @@ export default function LoginPage() {
             {t("login.subtitle")}
           </p>
 
-          {/* role selector — cosmetic only now: it sets the button label,
-              but actual navigation after login is driven entirely by the
-              real party_type the backend returns, not this selection */}
-          <div
-            className="grid grid-cols-3 gap-2 p-1 rounded-xl mb-7"
-            style={{ backgroundColor: COLORS.greige }}
-          >
-            {ROLES.map((r) => (
-              <button
-                key={r.key}
-                type="button"
-                onClick={() => setRole(r.key)}
-                className="text-xs sm:text-sm py-2 px-1 rounded-lg transition-colors font-medium"
-                style={
-                  role === r.key
-                    ? { backgroundColor: COLORS.forest, color: "white" }
-                    : { color: "#5b6154" }
-                }
-              >
-                {t(r.labelKey)}
-              </button>
-            ))}
-          </div>
+          {notice && (
+            <div
+              className="mb-4 rounded-lg px-3 py-2 text-sm"
+              style={{ backgroundColor: "#e8f3e6", color: "#2f6b34" }}
+            >
+              {notice}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
@@ -337,7 +290,7 @@ export default function LoginPage() {
                 <Loader2 size={16} className="animate-spin" />
               ) : (
                 <>
-                  {t("login.signInAs", { role: activeRoleLabel })}
+                  {t("login.signIn")}
                   <ArrowRight size={16} className={isRTL ? "rotate-180" : ""} />
                 </>
               )}

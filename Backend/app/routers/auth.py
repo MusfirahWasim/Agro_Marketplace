@@ -16,9 +16,9 @@ async def signup(data: SignupRequest, db: AsyncSession = Depends(get_db)):
     request (unlike v1's party_type), since Admin is a single, seeded
     account that never goes through this endpoint.
 
-    The created user has active_status=False — they cannot log in
-    until the Admin approves them (see AdminAgents.jsx / admin.py's
-    approve endpoint).
+    The created user has active_status=False and is_approved=False —
+    they cannot log in until the Admin approves them (see AdminAgents.jsx
+    / admin.py's approve endpoint).
     """
     return await auth_service.signup(db, data)
 
@@ -26,8 +26,9 @@ async def signup(data: SignupRequest, db: AsyncSession = Depends(get_db)):
 @router.post("/login", response_model=TokenResponse)
 async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     """
-    Single login endpoint for both roles. The returned `role` is what
-    the frontend uses to route to /admin/* or /agent/*.
+    Public login endpoint for commission agents only. Administrator
+    accounts are provisioned outside this website and cannot sign in
+    through this interface.
     """
     return await auth_service.login(db, data)
 

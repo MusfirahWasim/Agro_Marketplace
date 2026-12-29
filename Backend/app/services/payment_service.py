@@ -1,12 +1,14 @@
 from decimal import Decimal
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from fastapi import HTTPException
 
 from app.models.payment import Payment
 from app.models.account import Account
+from app.models.buyer import Buyer
+from app.models.supplier import Supplier
 from app.models.sale import Sale
 from app.models.transaction import Transaction
 from app.schemas.payment import PaymentCreate
@@ -108,6 +110,32 @@ async def _allocate_buyer_payment_fifo(
         )
 
 
+async def get_account_owned_by_agent(db: AsyncSession, account_id: int, agent_id: int) -> Account:
+    """
+    The account must belong to one of THIS agent's own buyers or suppliers
+    (or be the agent's own account). Anything else — including an account
+    that doesn't exist — is the same 404, matching buyer_service.get_buyer /
+    supplier_service.get_supplier, so a caller can't probe whether another
+    agent's account exists.
+    """
+    account = await get_account_by_id(db, account_id)  # 404 if it doesn't exist
+
+    if account.buyer_id is not None:
+        owner_agent = (
+            await db.execute(select(Buyer.agent_id).where(Buyer.buyer_id == account.buyer_id))
+        ).scalar_one_or_none()
+    elif account.supplier_id is not None:
+        owner_agent = (
+            await db.execute(select(Supplier.agent_id).where(Supplier.supplier_id == account.supplier_id))
+        ).scalar_one_or_none()
+    else:
+        owner_agent = account.agent_id
+
+    if owner_agent != agent_id:
+        raise HTTPException(status_code=404, detail="Account not found")
+    return account
+
+
 async def create_payment(
     db: AsyncSession, agent_id: int, created_by: int, data: PaymentCreate
 ) -> Payment:
@@ -124,8 +152,12 @@ async def create_payment(
     Payments targeting an agent's OWN account are rejected — that
     account only receives system-posted commission credits (see
     commission_service.py), it isn't a manual payment target.
+
+    Ownership: the account must belong to one of this agent's own buyers or
+    suppliers (404 otherwise) — checked BEFORE anything is written, so a
+    rejected request leaves no payment, receipt or ledger row behind.
     """
-    account = await get_account_by_id(db, data.account_id)
+    account = await get_account_owned_by_agent(db, data.account_id, agent_id)
     if account.agent_id is not None:
         raise HTTPException(
             status_code=400,
@@ -168,10 +200,17 @@ async def create_payment(
     return payment
 
 
-async def get_payment(db: AsyncSession, payment_id: int) -> Payment:
+async def get_payment(
+    db: AsyncSession, payment_id: int, agent_id: Optional[int] = None
+) -> Payment:
+    """
+    When agent_id is given, only that agent's own payments are visible — any
+    other payment is a 404 (same as one that doesn't exist). Leave it None
+    only for internal/admin callers.
+    """
     result = await db.execute(select(Payment).where(Payment.payment_id == payment_id))
     payment = result.scalar_one_or_none()
-    if not payment:
+    if not payment or (agent_id is not None and payment.agent_id != agent_id):
         raise HTTPException(status_code=404, detail="Payment not found")
     return payment
 

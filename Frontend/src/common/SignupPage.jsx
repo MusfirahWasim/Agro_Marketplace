@@ -40,21 +40,6 @@ import { signup } from "../handlers/auth";
  * never swap position. Only the right form panel gets dir={isRTL ? "rtl" : "ltr"}.
  */
 
-const ROLES = [
-  { key: "supplier", labelKey: "common.roles.supplier" },
-  { key: "agent", labelKey: "common.roles.agent" },
-  { key: "buyer", labelKey: "common.roles.buyer" },
-];
-
-// Maps the UI role key to the backend's party_type code. Admin is
-// deliberately absent — self-signup only covers these 3, same
-// restriction already enforced server-side by SignupRequest.
-const ROLE_TO_PARTY_TYPE = {
-  supplier: "S",
-  agent: "CA",
-  buyer: "B",
-};
-
 // Basic client-side format checks — not exhaustive, just enough to
 // catch obviously malformed input before a round trip.
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -79,7 +64,6 @@ const COLORS = {
 export default function SignupPage() {
   const { t, isRTL } = useLanguage();
   const navigate = useNavigate();
-  const [role, setRole] = useState("buyer");
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [agreed, setAgreed] = useState(false);
@@ -135,8 +119,8 @@ export default function SignupPage() {
     // more silent dropping of data. See the file-level comment above.
     const payload = {
       name: form.fullName,
-      party_type: ROLE_TO_PARTY_TYPE[role],
-      phone: form.phone,
+      // send exactly what was validated: digits only (the backend caps phone at 13 chars)
+      phone: form.phone.replace(/[\s-]/g, ""),
       email: form.email,
       password: form.password,
     };
@@ -151,13 +135,17 @@ export default function SignupPage() {
       return;
     }
 
-    // /api/auth/signup returns the created party, not a token pair —
-    // there's no auto-login on signup, so routing to /login is correct
-    // as-is, not a placeholder.
-    navigate("/login", { replace: true });
+    // /api/auth/signup returns the created user, not a token pair — there is
+    // no auto-login, and the new account stays inactive until the admin
+    // approves it, so say so on the login page instead of failing silently.
+    navigate("/login", {
+      replace: true,
+      state: {
+        notice:
+          "Account created. An administrator must approve it before you can sign in.",
+      },
+    });
   }
-
-  const activeRoleLabel = t(ROLES.find((r) => r.key === role).labelKey);
 
   return (
     <div className="min-h-screen w-full flex flex-col" style={{ backgroundColor: COLORS.cream }}>
@@ -278,27 +266,13 @@ export default function SignupPage() {
             </p>
           </div>
 
-          {/* Role tabs — same pattern as LoginPage.jsx */}
-          <div
-            className="grid grid-cols-3 gap-2 p-1 rounded-xl mb-7"
-            style={{ backgroundColor: COLORS.greige }}
+          <p
+            className="text-xs mb-5 px-3 py-2 rounded-lg"
+            style={{ backgroundColor: COLORS.greige, color: COLORS.sub }}
           >
-            {ROLES.map((r) => (
-              <button
-                key={r.key}
-                type="button"
-                onClick={() => setRole(r.key)}
-                className="text-xs sm:text-sm py-2 px-1 rounded-lg transition-colors font-medium"
-                style={
-                  role === r.key
-                    ? { backgroundColor: COLORS.forest, color: "white" }
-                    : { color: COLORS.sub }
-                }
-              >
-                {t(r.labelKey)}
-              </button>
-            ))}
-          </div>
+            Commission agent accounts are reviewed by an administrator before
+            first sign-in.
+          </p>
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <Field label={t("signup.fullNameLabel")} required>
@@ -426,7 +400,7 @@ export default function SignupPage() {
                 <Loader2 size={16} className="animate-spin" />
               ) : (
                 <>
-                  {t("signup.signUpAs", { role: activeRoleLabel })}
+                  {t("signup.signUp")}
                   <ArrowRight size={16} className={isRTL ? "rotate-180" : ""} />
                 </>
               )}

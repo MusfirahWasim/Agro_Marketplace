@@ -1,5 +1,5 @@
 from typing import List
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -51,9 +51,17 @@ async def list_available_consignments(
 async def get_consignment(
     consignment_id: int,
     db: AsyncSession = Depends(get_db),
-    _agent: CommissionAgent = Depends(get_current_agent),
+    agent: CommissionAgent = Depends(get_current_agent),
 ):
-    return await consignment_service.get_consignment(db, consignment_id)
+    """
+    Only the agent managing this consignment can read it. Anyone else gets the
+    same 404 as for an ID that doesn't exist, so IDs can't be probed (they are
+    sequential integers, so they ARE guessable).
+    """
+    consignment = await consignment_service.get_consignment(db, consignment_id)
+    if consignment.agent_id != agent.agent_id:
+        raise HTTPException(status_code=404, detail="Consignment not found")
+    return consignment
 
 
 @router.patch("/{consignment_id}/status", response_model=ConsignmentRead)

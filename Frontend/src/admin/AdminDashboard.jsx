@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useLanguage } from "../i18n/LanguageContext";
-import Topbar from "./Topbar";
 import { getDashboardStats, getPendingAgents } from "../handlers/admin";
 
 /**
@@ -135,8 +134,11 @@ export default function AdminDashboard() {
           getPendingAgents(),
         ]);
         if (cancelled) return;
-        setStats(statsRes);
-        setPendingAgents(pendingRes ?? []);
+        if (statsRes.error || pendingRes.error) {
+          throw new Error(statsRes.error || pendingRes.error);
+        }
+        setStats(statsRes.data);
+        setPendingAgents(pendingRes.data ?? []);
         setStatus("ready");
       } catch (err) {
         if (cancelled) return;
@@ -161,8 +163,6 @@ export default function AdminDashboard() {
         .font-body { font-family: 'Inter', sans-serif; }
         .font-urdu { font-family: 'Noto Nastaliq Urdu', serif; }
       `}</style>
-
-      <Topbar />
 
       <div dir={isRTL ? "rtl" : "ltr"} className="flex-1 w-full font-body px-6 sm:px-12 py-10">
         <header className="flex items-end justify-between gap-6 pb-5 mb-7 border-b" style={{ borderColor: COLORS.border }}>

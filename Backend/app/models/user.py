@@ -10,12 +10,8 @@ class User(Base):
     login purposes — only ADMIN and COMMISSION_AGENT roles exist here;
     buyers/suppliers never log in and live in their own tables instead.
 
-    active_status doubles as the agent-approval gate (see
-    dependencies.py / auth_service.py): a newly-signed-up agent starts
-    at active_status=False until the single Admin approves them; the
-    same flag is reused later to suspend an agent. There is no separate
-    pending/approved/rejected field — this was a deliberate decision to
-    avoid a schema change.
+    is_approved tracks the signup review separately from active_status,
+    which the Admin can later use to suspend or reinstate an approved agent.
     """
 
     __tablename__ = "users"
@@ -31,11 +27,8 @@ class User(Base):
 
     role = Column(ENUM("ADMIN", "COMMISSION_AGENT"), nullable=False)
 
-    # New agent signups are inserted with active_status=False; the
-    # single Admin flips this to True to approve. Defaulting to True at
-    # the DB level (per the schema) is fine since the one Admin account
-    # is seeded directly and never goes through this gate.
     active_status = Column(Boolean, nullable=False, server_default="1")
+    is_approved = Column(Boolean, nullable=False, server_default="1")
 
     created_at = Column(TIMESTAMP, server_default=func.current_timestamp())
     updated_at = Column(

@@ -2,29 +2,24 @@ import { useEffect, useMemo, useState } from "react";
 import { Search, ShoppingCart, Percent, Wallet, Clock, Loader2, AlertCircle, Check, X, PackageCheck } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
 import { localizeTrader, formatAgentCurrency } from "./agentLocale";
-import { listOrdersAgainstMyConsignments, getOrder, updateOrderStatus } from "../handlers/order";
-import { listMyCommissions } from "../handlers/commission";
+import { listSales, updateSaleStatus } from "../handlers/sale";
 
 /**
  * AgentOrders.jsx
- * Commission Agent — orders placed against this agent's consignments.
+ * Commission Agent — the sales the agent has made (V1 called these "orders").
+ * Wired to the V2 API: ONE call, GET /api/sales, returns everything this table
+ * needs — lines, payment term, fulfilment status, payment status and each line's
+ * commission — so there are no per-row detail requests any more.
  *
- * THREE separate concepts the old mock conflated into one "status" column:
- *  1. order.status — real fulfillment lifecycle (pending/confirmed/
- *     completed/cancelled), with an action to actually drive it now.
- *  2. order.payment_term — set at order creation (cash/credit). This is
- *     what the old "Payment" column already showed, just source-corrected.
- *  3. payment_status — computed from actual payments, and per order.js
- *     ONLY getOrder(orderId) returns it, not the list endpoint. Since this
- *     is the full orders-management screen (not a dashboard preview),
- *     fetching detail per row is worth it here — flag if order volume
- *     grows large enough to need pagination instead of fetch-all.
+ * Three separate concepts, each from the sale itself:
+ *  1. status         — fulfilment lifecycle (pending -> confirmed -> completed,
+ *                      or cancelled). The actions here drive it.
+ *  2. payment_term   — "cash" | "credit" | "partial", set when the sale was created.
+ *  3. payment_status — "unpaid" | "partial" | "paid", computed from recorded payments.
  *
- * Commission amount is NOT on the order — it's a separate resource
- * (commission.js), cross-referenced here by order_id.
- *
- * GUESSED: payment_status's valid values aren't documented anywhere —
- * assumed "unpaid" | "partial" | "paid". Fix in normalizeOrder below if wrong.
+ * Commission is only created when a sale is COMPLETED, so it shows "—" until then.
+ * A sale can have several lines (different consignments/products); those rows
+ * show the first line plus a count.
  */
 
 const COLORS = {
@@ -42,18 +37,23 @@ const COLORS = {
   errorText: "#b5544a",
 };
 
-function normalizeOrder(raw) {
+// API sale -> the row this page renders. Decimals arrive as strings.
+function normalizeSale(raw) {
+  const items = raw.items ?? [];
+  const first = items[0];
+  const multi = items.length > 1;
   return {
-    id: raw.id,
-    consignedId: raw.consigned_id,
-    buyerName: raw.buyer?.name ?? raw.buyer_name ?? null,
-    itemName: raw.item_name ?? raw.supply?.item_name ?? null,
-    quantity: raw.quantity_ordered,
-    unit: raw.unit ?? raw.supply?.unit ?? "kg",
-    amount: raw.total_amount,
-    paymentTerm: raw.payment_term, // "cash" | "credit" (guessed enum, matches old mock's values)
+    id: raw.sale_id,
+    consignedId: multi ? `${first.consignment_id} +${items.length - 1}` : first?.consignment_id ?? "—",
+    buyerName: raw.buyer_name ?? null,
+    itemName: multi ? `${first.product_name} +${items.length - 1} more` : first?.product_name ?? null,
+    // units can differ between lines, so a multi-line sale shows a line count instead
+    quantity: multi ? items.length : first ? Number(first.quantity) : 0,
+    unit: multi ? "items" : first?.unit ?? "kg",
+    amount: Number(raw.total_amount),
+    paymentTerm: raw.payment_term, // "cash" | "credit" | "partial"
     status: raw.status, // "pending" | "confirmed" | "completed" | "cancelled"
-    date: raw.created_at ?? null,
+    date: raw.sale_date ?? null,
   };
 }
 
@@ -98,45 +98,43 @@ export default function AgentOrders() {
   const [transitioningId, setTransitioningId] = useState(null);
   const [actionError, setActionError] = useState(null);
 
+  // one response fills the table, the commission column and the payment-status column
+  function applySales(sales) {
+    const sorted = [...sales].sort((a, b) => new Date(b.sale_date) - new Date(a.sale_date));
+    setOrders(sorted.map(normalizeSale));
+
+    const commMap = {};
+    const payMap = {};
+    for (const sale of sorted) {
+      const amounts = (sale.items ?? [])
+        .map((i) => i.commission_amount)
+        .filter((c) => c != null)
+        .map(Number);
+      // no commission rows until the sale is completed
+      if (amounts.length) commMap[sale.sale_id] = amounts.reduce((a, b) => a + b, 0);
+      payMap[sale.sale_id] = { paymentStatus: sale.payment_status };
+    }
+    setCommissionByOrder(commMap);
+    setPaymentByOrder(payMap);
+  }
+
   async function fetchOrders() {
     setLoading(true);
     setLoadError(null);
-
-    const [listRes, commissionsRes] = await Promise.all([
-      listOrdersAgainstMyConsignments(),
-      listMyCommissions(),
-    ]);
-    if (listRes.error) {
-      setLoadError(listRes.error);
+    const { data, error } = await listSales();
+    if (error) {
+      setLoadError(error);
       setOrders([]);
-      setLoading(false);
-      return;
+    } else {
+      applySales(data ?? []);
     }
-
-    const list = (listRes.data ?? []).map(normalizeOrder);
-    setOrders(list);
-
-    // commission_amount lives on the commission resource, not the order
-    const commMap = {};
-    (commissionsRes.data ?? []).forEach((c) => {
-      if (c.order_id != null) commMap[c.order_id] = c.commission_amount;
-    });
-    setCommissionByOrder(commMap);
-
-    // payment_status/amount_paid only come from the per-order detail call
-    const details = await Promise.all(list.map((o) => getOrder(o.id)));
-    const payMap = {};
-    details.forEach((res, i) => {
-      if (!res.error && res.data) {
-        payMap[list[i].id] = {
-          paymentStatus: res.data.payment_status,
-          amountPaid: res.data.amount_paid,
-        };
-      }
-    });
-    setPaymentByOrder(payMap);
-
     setLoading(false);
+  }
+
+  // quiet re-read after a status change (completing a sale creates its commissions)
+  async function refreshOrders() {
+    const { data } = await listSales();
+    if (data) applySales(data);
   }
 
   useEffect(() => {
@@ -146,11 +144,12 @@ export default function AgentOrders() {
   async function handleTransition(orderId, status) {
     setActionError(null);
     setTransitioningId(orderId);
-    const { error } = await updateOrderStatus(orderId, status);
+    const { error } = await updateSaleStatus(orderId, status);
     if (error) {
       setActionError(error);
     } else {
       setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
+      refreshOrders();
     }
     setTransitioningId(null);
   }

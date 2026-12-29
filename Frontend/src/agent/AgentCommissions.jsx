@@ -8,31 +8,30 @@ import {
   Search,
   Loader2,
   AlertCircle,
-  Check,
 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
 import { localizeTrader, formatAgentCurrency } from "./agentLocale";
-import { listMyCommissions, markCommissionPaid } from "../handlers/commission";
+import { listCommissions } from "../handlers/commission";
+import { listSales } from "../handlers/sale";
 
 /**
  * AgentCommissions.jsx
- * Commission Agent — commission earnings on orders fulfilled through their consignments.
+ * Commission Agent — commission earned on completed sales. Wired to the V2 API.
  * Fully localized: renders in English or Urdu (including trader names, dates,
  * currency, and status labels) via LanguageContext.
  *
- * Data comes from GET /api/commissions/me (see handlers/commission.js).
+ * Data: GET /api/commissions (commission.js), joined with GET /api/sales so each
+ * row can show the sale amount and consignment — those live on the sale line the
+ * commission came from, not on the commission itself.
  *
- * NOTE ON FIELD NAMES: there's no formal schema for the commission object yet
- * (same gap admin.js flags for the dashboard endpoint). commission.js only
- * confirms `payout_status` is derived server-side. Everything else below is
- * an educated guess at the response shape — see normalizeCommission() below,
- * which is the single place to fix field names if the real response differs.
+ * NO MANUAL PAYOUT: the backend posts a commission to the agent's own account
+ * at the moment a sale is completed (the agent already holds the buyer's
+ * money), so there is no "mark paid" step and these rows are read-only.
+ * payout_status is derived from the ledger and will normally read "paid".
+ * A commission row only exists once its sale is COMPLETED.
  *
- * STYLING: matches LoginPage.jsx's actual tokens — same COLORS object and
- * the same .font-display / .font-body / .font-urdu class convention (only
- * headings switch to Urdu font; body text, inputs, and labels stay Inter).
- * Status-badge tints have no precedent in LoginPage (it has no badges), so
- * those three are new but derived from the same palette family.
+ * STYLING: matches LoginPage.jsx's tokens (same COLORS object and the
+ * .font-display / .font-body / .font-urdu class convention).
  */
 
 const COLORS = {
@@ -52,19 +51,19 @@ const COLORS = {
   errorText: "#b5544a",
 };
 
-// Single place to adjust if the real /api/commissions/me response uses
-// different field names than assumed here.
-function normalizeCommission(raw) {
+// API commission (+ the sale line it came from) -> the shape this page renders.
+// Decimals arrive as strings, hence Number().
+function normalizeCommission(raw, item) {
   return {
-    id: raw.id,
-    orderId: raw.order_id,
-    consignedId: raw.consigned_id,
-    buyerName: raw.buyer?.name ?? raw.buyer_name ?? null,
-    saleAmount: raw.sale_amount,
-    rate: raw.commission_rate,
-    commissionAmount: raw.commission_amount,
+    id: raw.commission_id,
+    orderId: raw.sale_id,
+    consignedId: item?.consignment_id ?? null,
+    buyerName: raw.buyer_name ?? null,
+    saleAmount: item ? Number(item.total_amount) : null,
+    rate: Number(raw.commission_rate),
+    commissionAmount: Number(raw.commission_amount),
     payoutStatus: raw.payout_status, // "pending" | "paid" | "reversed"
-    date: raw.consigned_at ?? raw.date ?? null,
+    date: raw.created_at ?? null,
   };
 }
 
@@ -112,20 +111,24 @@ export default function AgentCommissions() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
 
-  // per-row mark-paid state
-  const [markingId, setMarkingId] = useState(null);
-  const [markingAll, setMarkingAll] = useState(false);
-  const [actionError, setActionError] = useState(null);
-
   async function fetchCommissions() {
     setLoading(true);
     setLoadError(null);
-    const { data, error } = await listMyCommissions();
-    if (error) {
-      setLoadError(error);
+    const [commRes, salesRes] = await Promise.all([listCommissions(), listSales()]);
+    if (commRes.error) {
+      setLoadError(commRes.error);
       setCommissions([]);
     } else {
-      setCommissions((data ?? []).map(normalizeCommission));
+      // sale amount + consignment live on the sale line the commission came from
+      const lines = {};
+      for (const sale of salesRes.data ?? []) {
+        for (const it of sale.items ?? []) lines[it.sale_item_id] = it;
+      }
+      setCommissions(
+        [...(commRes.data ?? [])]
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+          .map((c) => normalizeCommission(c, lines[c.sale_item_id]))
+      );
     }
     setLoading(false);
   }
@@ -168,47 +171,20 @@ export default function AgentCommissions() {
     return { earned, paid, pending, avgRate };
   }, [commissions]);
 
+  // "this month" card: only commissions created since the 1st
+  const [monthStart] = useState(() => {
+    const d = new Date();
+    return new Date(d.getFullYear(), d.getMonth(), 1);
+  });
+  const month = useMemo(() => {
+    const rows = commissions.filter((r) => r.date && new Date(r.date) >= monthStart);
+    const earned = rows.reduce((sum, r) => sum + r.commissionAmount, 0);
+    const avgRate = rows.length ? rows.reduce((sum, r) => sum + r.rate, 0) / rows.length : 0;
+    return { count: rows.length, earned, avgRate };
+  }, [commissions, monthStart]);
+
   const pendingItems = commissions.filter((r) => r.payoutStatus === "pending");
   const pendingPreview = pendingItems.slice(0, 4);
-
-  async function handleMarkPaid(commissionId) {
-    setActionError(null);
-    setMarkingId(commissionId);
-    const { error } = await markCommissionPaid(commissionId);
-    if (error) {
-      setActionError(error);
-    } else {
-      setCommissions((prev) =>
-        prev.map((r) => (r.id === commissionId ? { ...r, payoutStatus: "paid" } : r))
-      );
-    }
-    setMarkingId(null);
-  }
-
-  // There's no bulk "request payout" endpoint on the backend — only
-  // POST /api/commissions/:id/mark-paid, called by the owning agent
-  // or an admin. This loops it across every currently-pending row.
-  // Worth confirming agents should be able to self-mark paid at all,
-  // vs. this being admin-only in practice.
-  async function handleMarkAllPending() {
-    if (pendingItems.length === 0) return;
-    setActionError(null);
-    setMarkingAll(true);
-    const results = await Promise.all(
-      pendingItems.map((r) => markCommissionPaid(r.id).then((res) => ({ id: r.id, ...res })))
-    );
-    const failed = results.filter((r) => r.error);
-    const succeededIds = new Set(results.filter((r) => !r.error).map((r) => r.id));
-    setCommissions((prev) =>
-      prev.map((r) => (succeededIds.has(r.id) ? { ...r, payoutStatus: "paid" } : r))
-    );
-    if (failed.length > 0) {
-      setActionError(
-        `${failed.length} of ${pendingItems.length} could not be marked paid: ${failed[0].error}`
-      );
-    }
-    setMarkingAll(false);
-  }
 
   const thStyle = { color: COLORS.muted };
   const headingClass = `${isUr ? "font-urdu" : "font-display"}`;
@@ -253,13 +229,6 @@ export default function AgentCommissions() {
             >
               {t("agent.commissions.retry") || "Retry"}
             </button>
-          </div>
-        )}
-
-        {actionError && (
-          <div className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm" style={{ backgroundColor: COLORS.errorBg, color: COLORS.errorText }}>
-            <AlertCircle size={16} />
-            {actionError}
           </div>
         )}
 
@@ -324,16 +293,15 @@ export default function AgentCommissions() {
                         <th className="px-5 py-3 text-left text-xs font-medium" style={thStyle}>{t("agent.common.table.rate")}</th>
                         <th className="px-5 py-3 text-left text-xs font-medium" style={thStyle}>{t("agent.common.table.commission")}</th>
                         <th className="px-5 py-3 text-left text-xs font-medium" style={thStyle}>{t("agent.common.table.status")}</th>
-                        <th className="px-5 py-3 text-left text-xs font-medium" style={thStyle} />
                       </tr>
                     </thead>
                     <tbody>
                       {filtered.map((r) => (
                         <tr key={r.id} className="border-t" style={{ borderColor: COLORS.border }}>
                           <td className="px-5 py-4 text-sm font-semibold" style={{ color: COLORS.ink }}>#{r.orderId}</td>
-                          <td className="px-5 py-4 text-sm" style={{ color: COLORS.muted }}>#{r.consignedId}</td>
+                          <td className="px-5 py-4 text-sm" style={{ color: COLORS.muted }}>{r.consignedId == null ? "—" : `#${r.consignedId}`}</td>
                           <td className="px-5 py-4 text-sm">{r.buyerName ? trader(r.buyerName) : "—"}</td>
-                          <td className="px-5 py-4 text-sm">{formatAgentCurrency(r.saleAmount, t)}</td>
+                          <td className="px-5 py-4 text-sm">{r.saleAmount == null ? "—" : formatAgentCurrency(r.saleAmount, t)}</td>
                           <td className="px-5 py-4 text-sm">{r.rate}%</td>
                           <td className="px-5 py-4 text-sm font-semibold" style={{ color: COLORS.ink }}>
                             {formatAgentCurrency(r.commissionAmount, t)}
@@ -341,28 +309,11 @@ export default function AgentCommissions() {
                           <td className="px-5 py-4 text-sm">
                             <StatusBadge meta={STATUS_META[r.payoutStatus]} />
                           </td>
-                          <td className="px-5 py-4 text-sm">
-                            {r.payoutStatus === "pending" && (
-                              <button
-                                onClick={() => handleMarkPaid(r.id)}
-                                disabled={markingId === r.id || markingAll}
-                                className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-transform active:scale-[0.99] disabled:opacity-50"
-                                style={{ borderColor: COLORS.leaf, color: COLORS.leaf }}
-                              >
-                                {markingId === r.id ? (
-                                  <Loader2 size={13} className="animate-spin" />
-                                ) : (
-                                  <Check size={13} />
-                                )}
-                                {t("agent.commissions.markPaid") || "Mark Paid"}
-                              </button>
-                            )}
-                          </td>
                         </tr>
                       ))}
                       {filtered.length === 0 && (
                         <tr>
-                          <td colSpan={8} className="px-5 py-10 text-center text-sm" style={{ color: COLORS.muted }}>
+                          <td colSpan={7} className="px-5 py-10 text-center text-sm" style={{ color: COLORS.muted }}>
                             {t("agent.commissions.noResults")}
                           </td>
                         </tr>
@@ -396,15 +347,6 @@ export default function AgentCommissions() {
                       {t("agent.commissions.nothingPending")}
                     </p>
                   )}
-                  <button
-                    onClick={handleMarkAllPending}
-                    disabled={pendingItems.length === 0 || markingAll}
-                    className="mt-5 flex w-full items-center justify-center gap-2 rounded-lg py-2.5 text-sm font-medium transition-transform active:scale-[0.99] disabled:opacity-70"
-                    style={{ backgroundColor: COLORS.gold, color: COLORS.forestDark }}
-                  >
-                    {markingAll && <Loader2 size={14} className="animate-spin" />}
-                    {t("agent.commissions.markAllPending") || "Mark all pending as paid"}
-                  </button>
                 </div>
 
                 {/* This month summary */}
@@ -415,15 +357,15 @@ export default function AgentCommissions() {
                   <div className="mt-4 flex flex-col gap-3 text-sm">
                     <div className="flex justify-between">
                       <span style={{ color: COLORS.muted }}>{t("agent.commissions.thisMonth.ordersCommissioned")}</span>
-                      <span className="font-semibold" style={{ color: COLORS.ink }}>{commissions.length}</span>
+                      <span className="font-semibold" style={{ color: COLORS.ink }}>{month.count}</span>
                     </div>
                     <div className="flex justify-between">
                       <span style={{ color: COLORS.muted }}>{t("agent.commissions.thisMonth.totalCommission")}</span>
-                      <span className="font-semibold" style={{ color: COLORS.ink }}>{formatAgentCurrency(totals.earned, t)}</span>
+                      <span className="font-semibold" style={{ color: COLORS.ink }}>{formatAgentCurrency(month.earned, t)}</span>
                     </div>
                     <div className="flex justify-between">
                       <span style={{ color: COLORS.muted }}>{t("agent.commissions.thisMonth.avgRate")}</span>
-                      <span className="font-semibold" style={{ color: COLORS.ink }}>{totals.avgRate.toFixed(1)}%</span>
+                      <span className="font-semibold" style={{ color: COLORS.ink }}>{month.avgRate.toFixed(1)}%</span>
                     </div>
                   </div>
                 </div>

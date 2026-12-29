@@ -20,8 +20,8 @@ async def signup(db: AsyncSession, data: SignupRequest) -> User:
     """
     Self-registration is agent-only (see schemas/auth.py) — there is no
     party_type branch here like v1 had. A new agent is inserted with
-    active_status=False; they cannot log in until the single Admin
-    approves them (see login() below).
+    active_status=False and is_approved=False; they cannot log in until
+    the single Admin approves them (see login() below).
 
     Design decision: this also creates the agent's CommissionAgent
     profile row AND their own ledger Account (opening_balance=0.00) in
@@ -42,6 +42,7 @@ async def signup(db: AsyncSession, data: SignupRequest) -> User:
         email=data.email,
         password_hash=get_password_hash(data.password),
         active_status=False,
+        is_approved=False,
     )
     db.add(user)
 
@@ -82,11 +83,15 @@ async def login(db: AsyncSession, data: LoginRequest) -> dict:
     if not user or not verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
-    if not user.active_status:
-        # Deliberately generic — active_status covers both "pending
-        # approval" and "suspended" with no way to tell them apart at
-        # the data level (per project decision), so the message doesn't
-        # claim to know which one this is.
+    if user.role == "ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Administrator accounts cannot sign in through this website.",
+        )
+
+    if not user.active_status or (
+        user.role == "COMMISSION_AGENT" and not user.is_approved
+    ):
         raise HTTPException(
             status_code=403,
             detail="This account is inactive. Please contact the administrator.",
@@ -111,7 +116,9 @@ async def refresh_access_token(db: AsyncSession, refresh_token: str) -> dict:
     result = await db.execute(select(User).where(User.user_id == int(user_id)))
     user = result.scalar_one_or_none()
 
-    if not user or not user.active_status:
+    if not user or user.role == "ADMIN" or not user.active_status or (
+        user.role == "COMMISSION_AGENT" and not user.is_approved
+    ):
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
     return _build_token_pair(user)

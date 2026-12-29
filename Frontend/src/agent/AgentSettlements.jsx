@@ -2,30 +2,24 @@ import { useEffect, useMemo, useState } from "react";
 import { Landmark, CircleCheck, Clock, AlertTriangle, ChevronDown, Search, Loader2, AlertCircle, Check, X } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
 import { localizeTrader, formatAgentCurrency, formatAgentDate } from "./agentLocale";
-import { listMyPayments, createPayment } from "../handlers/payment";
-import { getMyLedger } from "../handlers/account";
+import { listPayments, createPayment } from "../handlers/payment";
+import { listSuppliers } from "../handlers/supplier";
+import { getSupplierAccount } from "../handlers/account";
 
 /**
  * AgentSettlements.jsx
- * Commission Agent — payments the agent owes/has paid to suppliers.
+ * Commission Agent — what the agent owes suppliers, and what has been paid.
+ * Wired to the V2 API.
  *
- * SETTLED rows are real: listMyPayments(), filtered to payee_type === "S"
- * (agent paying a supplier). Solid fields straight from payment.js's own
- * payload spec (amount_paid, payment_method, transaction_reference,
- * payment_date).
+ *   - settled rows      <- payments recorded against supplier accounts
+ *   - outstanding rows  <- each supplier's ledger account. Supplier balances are
+ *                          stored NEGATIVE when the agent owes them, so the sign
+ *                          is flipped. One account request per supplier.
+ *   - "Settle"          <- createPayment({ account_id, ... }) on that account;
+ *                          the backend issues the receipt
  *
- * DUE/OVERDUE rows are still on shaky ground: getMyLedger()'s response
- * shape is undocumented anywhere (same gap as AgentDashboard's "Owed to
- * Suppliers" widget — same guessed field names, see normalizeLedgerEntry).
- * There's also no due_date field documented on a ledger entry, so
- * due-vs-overdue can't be reliably computed — everything outstanding is
- * bucketed as "due" until a due-date field is confirmed to exist.
- *
- * REAL ACTION: createPayment() actually exists, so the "Settle" button here
- * is wired for real — it opens an inline form and creates a real payment.
- * Note createPayment's payload has no consignment-reference field at all
- * (only an optional order_id) — a settlement here is agent-to-supplier
- * money movement, not tied to one specific consignment.
+ * V2 has no due dates, so an outstanding balance is always "due" (never
+ * "overdue"), and a payment isn't tied to a specific order.
  */
 
 const COLORS = {
@@ -44,37 +38,36 @@ const COLORS = {
   errorText: "#b5544a",
 };
 
+// supplier payment -> row
 function normalizePayment(raw) {
   return {
     kind: "payment",
-    id: raw.id,
-    supplierName: raw.payee?.name ?? raw.payee_name ?? null,
-    supplierId: raw.payee_id,
-    payeeType: raw.payee_type,
-    orderId: raw.order_id ?? null,
-    amount: raw.amount_paid ?? 0,
+    id: raw.payment_id,
+    supplierName: raw.owner_name ?? null,
+    supplierId: null,
+    orderId: null,
+    amount: Number(raw.amount_paid),
     method: raw.payment_method,
     reference: raw.transaction_reference ?? null,
-    date: raw.payment_date ?? raw.created_at ?? null,
+    date: raw.payment_date ?? null,
     status: "settled",
   };
 }
 
-// Guessed shape — see file header note.
-function normalizeLedgerEntry(raw) {
-  const amount = Math.abs(raw.amount ?? 0);
-  const direction = raw.direction ?? (raw.amount < 0 ? "payable" : "receivable");
+// a supplier we still owe money -> row (amount is already the positive amount owed)
+function normalizePayable(supplier, account, amount) {
   return {
     kind: "ledger",
-    id: raw.id,
-    supplierName: raw.counterparty_name ?? raw.party_name ?? null,
-    supplierId: raw.counterparty_id ?? raw.party_id ?? null,
-    orderId: raw.order_id ?? null,
+    id: supplier.supplier_id,
+    accountId: account.account_id,
+    supplierName: supplier.name,
+    supplierId: supplier.supplier_id,
+    orderId: null,
     amount,
-    direction,
-    dueDate: raw.due_date ?? null, // unconfirmed field — see header note
-    date: raw.created_at ?? null,
-    status: raw.due_date && new Date(raw.due_date) < new Date() ? "overdue" : "due",
+    direction: "payable",
+    dueDate: null,
+    date: null,
+    status: "due",
   };
 }
 
@@ -117,6 +110,10 @@ export default function AgentSettlements() {
   const [loadError, setLoadError] = useState(null);
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [monthStart] = useState(() => {
+    const d = new Date();
+    return new Date(d.getFullYear(), d.getMonth(), 1);
+  });
 
   // settle form state
   const [settlingId, setSettlingId] = useState(null);
@@ -127,8 +124,13 @@ export default function AgentSettlements() {
   async function fetchSettlements() {
     setLoading(true);
     setLoadError(null);
-    const [paymentsRes, ledgerRes] = await Promise.all([listMyPayments(), getMyLedger()]);
-    const firstError = paymentsRes.error || ledgerRes.error;
+    const [paymentsRes, suppliersRes] = await Promise.all([
+      listPayments(),
+      listSuppliers({ limit: 500 }),
+    ]);
+    const suppliers = suppliersRes.data ?? [];
+    const accountRes = await Promise.all(suppliers.map((s) => getSupplierAccount(s.supplier_id)));
+    const firstError = [paymentsRes, suppliersRes, ...accountRes].find((r) => r.error)?.error;
     if (firstError) {
       setLoadError(firstError);
       setRows([]);
@@ -137,12 +139,15 @@ export default function AgentSettlements() {
     }
 
     const settled = (paymentsRes.data ?? [])
-      .map(normalizePayment)
-      .filter((p) => p.payeeType === "S");
+      .filter((p) => p.owner_type === "supplier")
+      .sort((a, b) => new Date(b.payment_date) - new Date(a.payment_date))
+      .map(normalizePayment);
 
-    const outstanding = (ledgerRes.data ?? [])
-      .map(normalizeLedgerEntry)
-      .filter((l) => l.direction === "payable");
+    // owed = the (negative) balance on the supplier's ledger account, flipped
+    const outstanding = suppliers.flatMap((s, i) => {
+      const balance = Number(accountRes[i].data.current_balance);
+      return balance < 0 ? [normalizePayable(s, accountRes[i].data, -balance)] : [];
+    });
 
     setRows([...settled, ...outstanding]);
     setLoading(false);
@@ -166,11 +171,14 @@ export default function AgentSettlements() {
   }, [rows, query, statusFilter, language]);
 
   const totals = useMemo(() => {
-    const settled = rows.filter((r) => r.status === "settled").reduce((s, r) => s + r.amount, 0);
+    // "settled this month": only payments made since the 1st
+    const settled = rows
+      .filter((r) => r.status === "settled" && r.date && new Date(r.date) >= monthStart)
+      .reduce((s, r) => s + r.amount, 0);
     const due = rows.filter((r) => r.status === "due").reduce((s, r) => s + r.amount, 0);
     const overdue = rows.filter((r) => r.status === "overdue").reduce((s, r) => s + r.amount, 0);
     return { settled, due, overdue, owed: due + overdue };
-  }, [rows]);
+  }, [rows, monthStart]);
 
   const outstandingSorted = useMemo(
     () => rows.filter((r) => r.status === "due" || r.status === "overdue").sort((a, b) => b.amount - a.amount),
@@ -186,17 +194,18 @@ export default function AgentSettlements() {
 
   async function handleConfirmSettle(row) {
     setSettleError(null);
+    const amount = Number(settleForm.amount);
+    if (!(amount > 0)) {
+      setSettleError("Enter an amount above 0.");
+      return;
+    }
     setSettleSubmitting(true);
-    const payload = {
-      payee_id: row.supplierId,
-      payee_type: "S",
+    const { error } = await createPayment({
+      account_id: row.accountId,
+      amount_paid: amount,
       payment_method: settleForm.method,
-      amount_paid: Number(settleForm.amount),
-      ...(row.orderId ? { order_id: row.orderId } : {}),
       ...(settleForm.reference ? { transaction_reference: settleForm.reference } : {}),
-      payment_date: new Date().toISOString().slice(0, 10),
-    };
-    const { error } = await createPayment(payload);
+    });
     setSettleSubmitting(false);
     if (error) {
       setSettleError(error);
@@ -318,7 +327,7 @@ export default function AgentSettlements() {
                               )}
                             </td>
                           </tr>
-                          {settlingId === r.id && (
+                          {r.kind === "ledger" && settlingId === r.id && (
                             <tr style={{ backgroundColor: COLORS.greige }}>
                               <td colSpan={7} className="px-5 py-4">
                                 <div className="flex flex-wrap items-end gap-3">
@@ -334,6 +343,7 @@ export default function AgentSettlements() {
                                     >
                                       <option value="cash">{t("agent.common.payment.cash")}</option>
                                       <option value="card">{t("agent.common.payment.card") || "Card"}</option>
+                                      <option value="bank_transfer">Bank transfer</option>
                                       <option value="other">{t("agent.common.payment.other") || "Other"}</option>
                                     </select>
                                   </div>
@@ -344,6 +354,7 @@ export default function AgentSettlements() {
                                     <input
                                       type="number"
                                       min="0"
+                                      step="0.01"
                                       value={settleForm.amount}
                                       onChange={(e) => setSettleForm((f) => ({ ...f, amount: e.target.value }))}
                                       className="w-32 rounded-lg border px-3 py-2 text-sm"

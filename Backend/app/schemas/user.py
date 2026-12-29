@@ -19,6 +19,7 @@ class UserRead(BaseModel):
     cnic: Optional[str] = None
     email: EmailStr
     active_status: bool
+    is_approved: bool
     created_at: datetime
     updated_at: datetime
 
@@ -35,13 +36,7 @@ class UserUpdate(BaseModel):
 
 
 class UserAdminUpdate(BaseModel):
-    """
-    Admin-only update (AdminAgents.jsx) — this is the approve/suspend
-    toggle. Setting active_status True on a newly-signed-up agent is
-    the approval action; setting it False again later is a suspension.
-    v1's PartyAdminUpdate also had credit_limit here, but that concept
-    now lives on buyer.py/supplier.py, not users.
-    """
+    """Admin-only update for suspending or reinstating an approved agent."""
     active_status: Optional[bool] = None
 
 

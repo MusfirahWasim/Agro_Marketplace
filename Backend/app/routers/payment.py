@@ -36,11 +36,9 @@ async def create_payment(
     See payment_service.py for the full breakdown. A receipt is always
     generated alongside this, in the same transaction.
 
-    NOTE: no ownership check that data.account_id belongs to one of
-    this agent's own buyers/suppliers — payment_service.create_payment
-    only rejects agent-owned accounts, it doesn't verify the account's
-    buyer/supplier belongs to the caller. Worth tightening, same class
-    of gap as commission.py's get_commission.
+    Ownership: data.account_id must belong to one of this agent's own
+    buyers/suppliers — enforced in payment_service.create_payment (404
+    otherwise, nothing written).
     """
     payment = await payment_service.create_payment(db, agent.agent_id, current_user.user_id, data)
     return await _with_receipt_number(db, payment)
@@ -61,14 +59,14 @@ async def list_payments(
 @router.get("/account/{account_id}", response_model=List[PaymentRead])
 async def list_payments_for_account(
     account_id: int,
-    _agent: CommissionAgent = Depends(get_current_agent),
+    agent: CommissionAgent = Depends(get_current_agent),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    AgentLedger.jsx — a given account's payment history. No explicit
-    ownership check here either (same class of gap noted above) —
-    account_id isn't verified against the caller's own buyers/suppliers.
+    AgentLedger.jsx — a given account's payment history. The account must
+    belong to one of this agent's own buyers/suppliers (404 otherwise).
     """
+    await payment_service.get_account_owned_by_agent(db, account_id, agent.agent_id)
     payments = await payment_service.list_payments_for_account(db, account_id)
     for payment in payments:
         await _with_receipt_number(db, payment)
@@ -78,8 +76,9 @@ async def list_payments_for_account(
 @router.get("/{payment_id}", response_model=PaymentRead)
 async def get_payment(
     payment_id: int,
-    _agent: CommissionAgent = Depends(get_current_agent),
+    agent: CommissionAgent = Depends(get_current_agent),
     db: AsyncSession = Depends(get_db),
 ):
-    payment = await payment_service.get_payment(db, payment_id)
+    """Only a payment this agent recorded — anyone else's is a 404."""
+    payment = await payment_service.get_payment(db, payment_id, agent.agent_id)
     return await _with_receipt_number(db, payment)

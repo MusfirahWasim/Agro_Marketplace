@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   SlidersHorizontal,
@@ -8,6 +8,8 @@ import {
   Package,
   X,
 } from "lucide-react";
+import { listProducts, createProduct, setProductActive } from "../handlers/product";
+import { listConsignments } from "../handlers/consignment";
 
 /**
  * AgentProducts.jsx
@@ -20,63 +22,6 @@ import {
 
 const CATEGORIES = ["Grain", "Vegetable", "Fruit", "Pulses", "Other"];
 const UNITS = ["kg", "bag", "crate", "dozen", "ton", "maund"];
-
-const MOCK_PRODUCTS = [
-  {
-    product_id: 1,
-    name: "Basmati Rice",
-    category: "Grain",
-    unit: "bag",
-    description: "Premium long-grain basmati",
-    active_status: 1,
-    linked_lots: 3,
-  },
-  {
-    product_id: 2,
-    name: "Red Onion",
-    category: "Vegetable",
-    unit: "crate",
-    description: "Standard grade red onion",
-    active_status: 1,
-    linked_lots: 2,
-  },
-  {
-    product_id: 3,
-    name: "Wheat",
-    category: "Grain",
-    unit: "ton",
-    description: "Milling-grade wheat",
-    active_status: 1,
-    linked_lots: 1,
-  },
-  {
-    product_id: 4,
-    name: "Tomato",
-    category: "Vegetable",
-    unit: "crate",
-    description: "Fresh market tomato",
-    active_status: 1,
-    linked_lots: 1,
-  },
-  {
-    product_id: 5,
-    name: "Green Chili",
-    category: "Vegetable",
-    unit: "crate",
-    description: "",
-    active_status: 0,
-    linked_lots: 0,
-  },
-  {
-    product_id: 6,
-    name: "Chickpea",
-    category: "Pulses",
-    unit: "bag",
-    description: "Desi chickpea, sun-dried",
-    active_status: 1,
-    linked_lots: 0,
-  },
-];
 
 const FILTERS = ["all", ...CATEGORIES];
 
@@ -105,7 +50,58 @@ function emptyForm() {
 }
 
 export default function AgentProducts() {
-  const [products, setProducts] = useState(MOCK_PRODUCTS);
+  const [rawProducts, setRawProducts] = useState([]);
+  // product name -> number of this agent's open consignment lots.
+  // null = couldn't be loaded (the API has no per-product lot count, so
+  // it's derived from the agent's own consignments).
+  const [lots, setLots] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState(null);
+  const [busyId, setBusyId] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      setLoading(true);
+      const [prodRes, consRes] = await Promise.all([
+        listProducts({ activeOnly: false, limit: 500 }),
+        listConsignments(),
+      ]);
+      if (cancelled) return;
+      if (prodRes.error) {
+        setLoadError(prodRes.error);
+      } else {
+        setRawProducts(prodRes.data);
+        setLoadError(null);
+      }
+      if (consRes.data) {
+        const counts = {};
+        for (const c of consRes.data) {
+          const open =
+            (c.status === "pending" || c.status === "confirmed") &&
+            Number(c.quantity_remaining) > 0;
+          if (open) counts[c.product_name] = (counts[c.product_name] || 0) + 1;
+        }
+        setLots(counts);
+      }
+      setLoading(false);
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const products = useMemo(
+    () =>
+      rawProducts.map((p) => ({
+        ...p,
+        linked_lots: lots ? lots[p.name] || 0 : null,
+      })),
+    [rawProducts, lots]
+  );
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [formOpen, setFormOpen] = useState(false);
@@ -121,33 +117,43 @@ export default function AgentProducts() {
   }, [products, query, filter]);
 
   const totals = useMemo(() => {
-    const active = products.filter((p) => p.active_status === 1).length;
+    const active = products.filter((p) => p.active_status).length;
     const categories = new Set(products.map((p) => p.category)).size;
     const inUse = products.filter((p) => p.linked_lots > 0).length;
     return { active, categories, inUse };
   }, [products]);
 
-  function submitForm(e) {
+  async function submitForm(e) {
     e.preventDefault();
-    const newProduct = {
-      product_id: Math.max(0, ...products.map((p) => p.product_id)) + 1,
-      name: form.name,
+    setSaving(true);
+    setFormError(null);
+    const { data, error } = await createProduct({
+      name: form.name.trim(),
       category: form.category,
       unit: form.unit,
-      description: form.description,
-      active_status: 1,
-      linked_lots: 0,
-    };
-    setProducts((prev) => [newProduct, ...prev]);
+      description: form.description.trim() || null,
+    });
+    setSaving(false);
+    if (error) {
+      setFormError(error);
+      return;
+    }
+    setRawProducts((prev) => [data, ...prev]);
     setForm(emptyForm());
     setFormOpen(false);
   }
 
-  function toggleActive(id) {
-    setProducts((prev) =>
-      prev.map((p) =>
-        p.product_id === id ? { ...p, active_status: p.active_status ? 0 : 1 } : p
-      )
+  async function toggleActive(p) {
+    setBusyId(p.product_id);
+    const { data, error } = await setProductActive(p.product_id, !p.active_status);
+    setBusyId(null);
+    if (error) {
+      setLoadError(error);
+      return;
+    }
+    setLoadError(null);
+    setRawProducts((prev) =>
+      prev.map((x) => (x.product_id === data.product_id ? data : x))
     );
   }
 
@@ -179,6 +185,17 @@ export default function AgentProducts() {
       </div>
 
       <div className="px-6 sm:px-8">
+        {loadError && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#faeaea", color: "#b5544a" }}
+          >
+            {loadError}
+          </div>
+        )}
+        {loading && (
+          <p className="mt-6 text-sm cw-text-5c6b57">Loading products…</p>
+        )}
         {/* Green spotlight — mirrors the dashboard's accent card style */}
         <div className="mt-6 rounded-2xl cw-bg-1e4620 p-6 text-white shadow-sm">
           <div className="flex items-center gap-2">
@@ -186,7 +203,9 @@ export default function AgentProducts() {
             <h3 className="font-serif text-lg">Products without stock</h3>
           </div>
           <p className="mt-1 text-sm text-white/70">
-            {products.filter((p) => p.linked_lots === 0).length > 0
+            {!lots
+              ? "Stock information isn't available right now."
+              : products.filter((p) => p.linked_lots === 0).length > 0
               ? `${
                   products.filter((p) => p.linked_lots === 0).length
                 } product(s) have no open consignment lots yet.`
@@ -214,14 +233,14 @@ export default function AgentProducts() {
           <StatCard
             icon={Package}
             label="Currently in stock"
-            value={totals.inUse}
+            value={lots ? totals.inUse : "—"}
             sub="Have open lots"
             tone="light"
           />
           <StatCard
             icon={Boxes}
             label="Inactive"
-            value={products.filter((p) => p.active_status === 0).length}
+            value={products.filter((p) => !p.active_status).length}
             tone="light"
           />
         </div>
@@ -271,7 +290,8 @@ export default function AgentProducts() {
                   </h3>
                 </div>
                 <button
-                  onClick={() => toggleActive(p.product_id)}
+                  onClick={() => toggleActive(p)}
+                  disabled={busyId === p.product_id}
                   className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${
                     p.active_status
                       ? "cw-bg-2f6b34-10 cw-text-2f6b34 cw-ring-2f6b34-25"
@@ -287,14 +307,16 @@ export default function AgentProducts() {
               <div className="mt-4 flex items-center justify-between border-t cw-border-1e4620-8 pt-3 text-xs cw-text-8a9a86">
                 <span>Sold by {p.unit}</span>
                 <span>
-                  {p.linked_lots > 0
+                  {p.linked_lots === null
+                    ? ""
+                    : p.linked_lots > 0
                     ? `${p.linked_lots} open lot${p.linked_lots > 1 ? "s" : ""}`
                     : "No stock yet"}
                 </span>
               </div>
             </div>
           ))}
-          {filtered.length === 0 && (
+          {!loading && filtered.length === 0 && (
             <div className="col-span-full rounded-2xl bg-white p-10 text-center shadow-sm cw-ring-1e4620-8">
               <Boxes className="mx-auto h-6 w-6 cw-text-8a9a86" />
               <p className="mt-2 text-sm font-medium cw-text-3d4a3a">
@@ -322,7 +344,10 @@ export default function AgentProducts() {
                 </h2>
               </div>
               <button
-                onClick={() => setFormOpen(false)}
+                onClick={() => {
+                  setFormOpen(false);
+                  setFormError(null);
+                }}
                 className="rounded-full p-2 cw-text-5c6b57 cw-hoverbg-eef1e6"
                 aria-label="Close"
               >
@@ -389,11 +414,20 @@ export default function AgentProducts() {
                   placeholder="Grade, notes, variety..."
                 />
               </label>
+              {formError && (
+                <div
+                  className="rounded-xl px-4 py-2.5 text-sm"
+                  style={{ background: "#faeaea", color: "#b5544a" }}
+                >
+                  {formError}
+                </div>
+              )}
               <button
                 type="submit"
+                disabled={saving}
                 className="w-full rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95"
               >
-                Save product
+                {saving ? "Saving…" : "Save product"}
               </button>
             </form>
           </div>

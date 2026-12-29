@@ -9,8 +9,8 @@ import {
   Scale,
 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
-import Topbar from "./Topbar";
-import { getOutstandingBalances } from "../handlers/account";
+import DemoDataNotice from "../common/DemoDataNotice";
+import { getDemoBalances } from "../data/demoAdminData";
 
 /**
  * AdminOutstandingBalances.jsx
@@ -27,15 +27,7 @@ import { getOutstandingBalances } from "../handlers/account";
  * via inline style, useLanguage()/t() for copy. Table layout, consistent
  * with AdminSalesOverview / AdminCommissionsOverview.
  *
- * Expects:
- *   getOutstandingBalances(partyType) from ../handlers/account.js
- *     partyType: "buyer" | "supplier"
- *     -> resolves to an array shaped roughly like:
- *        { id, name, phone, city, outstanding_balance, last_activity_at }
- * account.js is listed in the spec as a straight reuse, but no exact
- * admin-facing signature is given for "outstanding only, by party type" —
- * this assumes that shape. Adjust to match routers/account.py once it's
- * built, or swap to filtering a general getAccounts() call client-side.
+ * Uses local preview data until an admin-scoped balances endpoint exists.
  */
 
 const COLORS = {
@@ -64,8 +56,6 @@ const currency = (value) =>
     currency: "PKR",
     maximumFractionDigits: 0,
   }).format(value ?? 0);
-
-const count = (value) => new Intl.NumberFormat("en-PK").format(value ?? 0);
 
 function daysAgo(dateStr, t) {
   if (!dateStr) return t("admin.outstandingBalances.noActivity");
@@ -121,13 +111,13 @@ export default function AdminOutstandingBalances() {
     async function load() {
       setStatus("loading");
       try {
-        const [buyersRes, suppliersRes] = await Promise.all([
-          getOutstandingBalances("buyer"),
-          getOutstandingBalances("supplier"),
-        ]);
+        const [buyersRes, suppliersRes] = [
+          getDemoBalances("buyer"),
+          getDemoBalances("supplier"),
+        ];
         if (cancelled) return;
-        setBuyerBalances(buyersRes ?? []);
-        setSupplierBalances(suppliersRes ?? []);
+        setBuyerBalances(buyersRes);
+        setSupplierBalances(suppliersRes);
         setStatus("ready");
       } catch (err) {
         if (cancelled) return;
@@ -172,9 +162,8 @@ export default function AdminOutstandingBalances() {
         .font-urdu { font-family: 'Noto Nastaliq Urdu', serif; }
       `}</style>
 
-      <Topbar />
-
       <div dir={isRTL ? "rtl" : "ltr"} className="flex-1 w-full font-body px-6 sm:px-12 py-10">
+        <DemoDataNotice />
         <header className="pb-5 mb-6 border-b" style={{ borderColor: COLORS.border }}>
           <h1 className={`text-3xl mb-1 ${isRTL ? "font-urdu" : "font-display"}`} style={{ color: COLORS.ink }}>
             {t("admin.outstandingBalances.title")}

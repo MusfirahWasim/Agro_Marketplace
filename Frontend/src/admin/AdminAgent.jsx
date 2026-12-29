@@ -12,8 +12,13 @@ import {
   Calendar,
 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
-import Topbar from "./Topbar";
-import { getPendingAgents, getAgents, approveAgent, rejectAgent } from "../handlers/admin";
+import {
+  getPendingAgents,
+  getAgents,
+  approveAgent,
+  rejectAgent,
+  setAgentActive,
+} from "../handlers/admin";
 
 /**
  * AdminAgents.jsx
@@ -25,18 +30,8 @@ import { getPendingAgents, getAgents, approveAgent, rejectAgent } from "../handl
  * display type, Inter for body, Noto Nastaliq Urdu when RTL, same
  * forest/gold palette, colors via inline style, useLanguage()/t() for copy.
  *
- * Expects on ../handlers/admin.js:
- *   getPendingAgents()            -> agents with approval_status === "pending"
- *   getAgents(status)             -> status: "active" | "inactive"
- *                                     (approved agents, split by is_active)
- *   approveAgent(agentId)         -> resolves on success
- *   rejectAgent(agentId, reason)  -> resolves on success, reason optional
- *
- * getAgents("active"/"inactive") isn't named explicitly in the V2 spec —
- * only list_pending_agents / approve_agent / reject_agent are — so this is
- * an assumed addition to admin_service.py / routers/admin.py needed to
- * back the "view active/inactive" half of this page. Adjust the handler
- * name/shape if the real endpoint differs.
+ * Pending signups are refreshed every 10 seconds. Approval, suspension,
+ * and reactivation use the admin API and update the current list on success.
  */
 
 const COLORS = {
@@ -87,10 +82,19 @@ function StatusBadge({ tab, t }) {
   );
 }
 
-function AgentCard({ agent, tab, t, isRTL, onApprove, onReject, actionState }) {
+function AgentCard({
+  agent,
+  tab,
+  t,
+  isRTL,
+  onApprove,
+  onReject,
+  onSetActive,
+  actionState,
+}) {
   const [showReject, setShowReject] = useState(false);
   const [reason, setReason] = useState("");
-  const busy = actionState === "approving" || actionState === "rejecting";
+  const busy = ["approving", "rejecting", "activating", "deactivating"].includes(actionState);
 
   return (
     <div className="rounded-xl border p-4" style={{ borderColor: COLORS.border, backgroundColor: "white" }}>
@@ -212,6 +216,30 @@ function AgentCard({ agent, tab, t, isRTL, onApprove, onReject, actionState }) {
           )}
         </div>
       )}
+      {tab !== "pending" && (
+        <div className="mt-3 pt-3 border-t" style={{ borderColor: COLORS.border }}>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onSetActive(agent, tab === "inactive")}
+            className="w-full flex items-center justify-center gap-1.5 text-sm font-medium py-2 rounded-lg border disabled:opacity-60"
+            style={
+              tab === "active"
+                ? { borderColor: COLORS.errorText, color: COLORS.errorText }
+                : { backgroundColor: COLORS.forest, color: "white" }
+            }
+          >
+            {busy ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : tab === "active" ? (
+              <UserX size={14} />
+            ) : (
+              <UserCheck size={14} />
+            )}
+            {tab === "active" ? t("admin.agents.deactivate") : t("admin.agents.activate")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -224,28 +252,49 @@ export default function AdminAgents() {
   const [actionStates, setActionStates] = useState({}); // agentId -> "approving" | "rejecting"
   const [banner, setBanner] = useState(null); // { type: "success" | "error", message }
 
-  async function load(activeTab) {
-    setStatus("loading");
-    setBanner(null);
-    try {
-      const result = activeTab === "pending" ? await getPendingAgents() : await getAgents(activeTab);
-      setAgents(result ?? []);
-      setStatus("ready");
-    } catch (err) {
-      console.error("Failed to load agents:", err);
-      setStatus("error");
-    }
-  }
-
   useEffect(() => {
-    load(tab);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    let cancelled = false;
+    let requestInFlight = false;
+
+    async function refresh(showLoading) {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      if (showLoading) {
+        setStatus("loading");
+        setBanner(null);
+      }
+
+      try {
+        const { data, error } =
+          tab === "pending" ? await getPendingAgents() : await getAgents(tab);
+        if (cancelled) return;
+        if (error) throw new Error(error);
+        setAgents((data ?? []).map((agent) => ({ ...agent, id: agent.user_id })));
+        setStatus("ready");
+      } catch (error) {
+        if (cancelled) return;
+        console.error("Failed to load agents:", error);
+        setStatus("error");
+      } finally {
+        requestInFlight = false;
+      }
+    }
+
+    refresh(true);
+    const timer =
+      tab === "pending" ? window.setInterval(() => refresh(false), 10000) : null;
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearInterval(timer);
+    };
   }, [tab]);
 
   async function handleApprove(agent) {
     setActionStates((s) => ({ ...s, [agent.id]: "approving" }));
     try {
-      await approveAgent(agent.id);
+      const { error } = await approveAgent(agent.id);
+      if (error) throw new Error(error);
       setAgents((prev) => prev.filter((a) => a.id !== agent.id));
       setBanner({ type: "success", message: t("admin.agents.approvedToast", { name: agent.name }) });
     } catch (err) {
@@ -263,7 +312,8 @@ export default function AdminAgents() {
   async function handleReject(agent, reason) {
     setActionStates((s) => ({ ...s, [agent.id]: "rejecting" }));
     try {
-      await rejectAgent(agent.id, reason);
+      const { error } = await rejectAgent(agent.id, reason);
+      if (error) throw new Error(error);
       setAgents((prev) => prev.filter((a) => a.id !== agent.id));
       setBanner({ type: "success", message: t("admin.agents.rejectedToast", { name: agent.name }) });
     } catch (err) {
@@ -278,6 +328,34 @@ export default function AdminAgents() {
     }
   }
 
+  async function handleSetActive(agent, active) {
+    setActionStates((states) => ({
+      ...states,
+      [agent.id]: active ? "activating" : "deactivating",
+    }));
+    try {
+      const { error } = await setAgentActive(agent.id, active);
+      if (error) throw new Error(error);
+      setAgents((previous) => previous.filter((item) => item.id !== agent.id));
+      setBanner({
+        type: "success",
+        message: t(
+          active ? "admin.agents.activatedToast" : "admin.agents.deactivatedToast",
+          { name: agent.name }
+        ),
+      });
+    } catch (error) {
+      console.error("Failed to change agent status:", error);
+      setBanner({ type: "error", message: t("admin.agents.actionError") });
+    } finally {
+      setActionStates((states) => {
+        const next = { ...states };
+        delete next[agent.id];
+        return next;
+      });
+    }
+  }
+
   return (
     <div className="min-h-screen w-full flex flex-col" style={{ backgroundColor: COLORS.cream }}>
       <style>{`
@@ -286,8 +364,6 @@ export default function AdminAgents() {
         .font-body { font-family: 'Inter', sans-serif; }
         .font-urdu { font-family: 'Noto Nastaliq Urdu', serif; }
       `}</style>
-
-      <Topbar />
 
       <div dir={isRTL ? "rtl" : "ltr"} className="flex-1 w-full font-body px-6 sm:px-12 py-10">
         <header className="pb-5 mb-6 border-b" style={{ borderColor: COLORS.border }}>
@@ -367,6 +443,7 @@ export default function AdminAgents() {
                 isRTL={isRTL}
                 onApprove={handleApprove}
                 onReject={handleReject}
+                onSetActive={handleSetActive}
                 actionState={actionStates[agent.id]}
               />
             ))}

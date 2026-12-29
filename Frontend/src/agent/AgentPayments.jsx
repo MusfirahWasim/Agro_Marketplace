@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   Wallet,
@@ -10,6 +10,10 @@ import {
   PlusCircle,
   X,
 } from "lucide-react";
+import { listPayments, createPayment } from "../handlers/payment";
+import { listBuyers } from "../handlers/buyer";
+import { listSuppliers } from "../handlers/supplier";
+import { getBuyerAccount, getSupplierAccount } from "../handlers/account";
 
 /**
  * AgentPayments.jsx
@@ -21,58 +25,32 @@ import {
  * even though both use the same underlying table.
  */
 
-const MOCK_BUYERS = [
-  { id: 301, name: "Rashid Traders", outstanding: 84500 },
-  { id: 302, name: "Fatima Provision Store", outstanding: 0 },
-  { id: 303, name: "Ali Wholesale Mart", outstanding: 152300 },
-];
+const METHOD_ICON = {
+  cash: Banknote,
+  card: CreditCard,
+  bank_transfer: Landmark,
+  other: Landmark,
+};
 
-const MOCK_SUPPLIERS = [
-  { id: 201, name: "Iqbal Farms", payable: 118000 },
-  { id: 202, name: "Nazir Produce Co.", payable: 0 },
-  { id: 203, name: "Chishti Estates", payable: 46200 },
-];
-
-const MOCK_PAYMENTS = [
-  {
-    payment_id: 5001,
-    direction: "in",
-    party_name: "Rashid Traders",
-    amount: 40000,
-    method: "cash",
-    reference: "",
-    date: "2026-08-30",
-  },
-  {
-    payment_id: 5000,
-    direction: "out",
-    party_name: "Iqbal Farms",
-    amount: 60000,
-    method: "card",
-    reference: "TXN-88213",
-    date: "2026-08-29",
-  },
-  {
-    payment_id: 4998,
-    direction: "in",
-    party_name: "Ali Wholesale Mart",
-    amount: 25000,
-    method: "cash",
-    reference: "",
-    date: "2026-08-27",
-  },
-  {
-    payment_id: 4995,
-    direction: "out",
-    party_name: "Chishti Estates",
-    amount: 30000,
-    method: "other",
-    reference: "Bank transfer ref 4471",
-    date: "2026-08-25",
-  },
-];
-
-const METHOD_ICON = { cash: Banknote, card: CreditCard, other: Landmark };
+// API payment -> the row shape this page renders. Direction is implied by
+// whose account the payment hit (buyer = money in, supplier = money out).
+// The create response may not carry the owner, so callers can pass a fallback.
+function toPayment(p, fallback = {}) {
+  return {
+    payment_id: p.payment_id,
+    direction: p.owner_type
+      ? p.owner_type === "buyer"
+        ? "in"
+        : "out"
+      : fallback.direction,
+    party_name: p.owner_name || fallback.name || "—",
+    amount: Number(p.amount_paid),
+    method: p.payment_method,
+    reference: p.transaction_reference || "",
+    receipt_number: p.receipt_number || "",
+    date: String(p.payment_date).slice(0, 10),
+  };
+}
 
 function currency(n) {
   return `Rs ${Number(n).toLocaleString()}`;
@@ -104,12 +82,116 @@ function emptyForm() {
 
 export default function AgentPayments() {
   const [tab, setTab] = useState("in"); // "in" = from buyers, "out" = to suppliers
-  const [payments, setPayments] = useState(MOCK_PAYMENTS);
+  const [payments, setPayments] = useState([]);
+  // parties carry their ledger account_id — a payment is posted to an account.
+  const [buyers, setBuyers] = useState([]); // { id, name, outstanding, account_id }
+  const [suppliers, setSuppliers] = useState([]); // { id, name, payable, account_id }
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState(null);
+  const [notice, setNotice] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      const [payRes, buyRes, supRes] = await Promise.all([
+        listPayments(),
+        listBuyers({ limit: 500 }),
+        listSuppliers({ limit: 500 }),
+      ]);
+      if (cancelled) return;
+      const problems = [];
+
+      if (payRes.error) {
+        problems.push(payRes.error);
+      } else {
+        setPayments(
+          [...payRes.data]
+            .sort(
+              (a, b) =>
+                new Date(b.payment_date) - new Date(a.payment_date) ||
+                b.payment_id - a.payment_id
+            )
+            .map((p) => toPayment(p))
+        );
+      }
+
+      // Balances come from each party's ledger account (one request per
+      // party). Buyer balances are positive when owed to you; supplier
+      // balances are stored NEGATIVE when you owe them. A party whose account
+      // can't be loaded can't be paid, so it's left out and reported.
+      const [buyAccs, supAccs] = await Promise.all([
+        Promise.all((buyRes.data || []).map((b) => getBuyerAccount(b.buyer_id))),
+        Promise.all((supRes.data || []).map((s) => getSupplierAccount(s.supplier_id))),
+      ]);
+      if (cancelled) return;
+
+      if (buyRes.error) problems.push(buyRes.error);
+      if (supRes.error) problems.push(supRes.error);
+      let skipped = 0;
+      const buyerRows = [];
+      (buyRes.data || []).forEach((b, i) => {
+        const acc = buyAccs[i].data;
+        if (!acc) return void skipped++;
+        buyerRows.push({
+          id: b.buyer_id,
+          name: b.name,
+          outstanding: Math.max(0, Number(acc.current_balance)),
+          account_id: acc.account_id,
+        });
+      });
+      const supplierRows = [];
+      (supRes.data || []).forEach((s2, i) => {
+        const acc = supAccs[i].data;
+        if (!acc) return void skipped++;
+        supplierRows.push({
+          id: s2.supplier_id,
+          name: s2.name,
+          payable: Math.max(0, -Number(acc.current_balance)),
+          account_id: acc.account_id,
+        });
+      });
+      if (skipped) problems.push(`${skipped} account(s) couldn't be loaded and aren't listed.`);
+
+      setBuyers(buyerRows);
+      setSuppliers(supplierRows);
+      setLoadError(problems.length ? problems.join(" · ") : null);
+      setLoading(false);
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // after a payment, re-read just that party's balance
+  async function refreshParty(direction, id) {
+    if (direction === "in") {
+      const { data } = await getBuyerAccount(id);
+      if (data) {
+        setBuyers((prev) =>
+          prev.map((b) =>
+            b.id === id ? { ...b, outstanding: Math.max(0, Number(data.current_balance)) } : b
+          )
+        );
+      }
+    } else {
+      const { data } = await getSupplierAccount(id);
+      if (data) {
+        setSuppliers((prev) =>
+          prev.map((x) =>
+            x.id === id ? { ...x, payable: Math.max(0, -Number(data.current_balance)) } : x
+          )
+        );
+      }
+    }
+  }
   const [query, setQuery] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState(emptyForm());
 
-  const parties = tab === "in" ? MOCK_BUYERS : MOCK_SUPPLIERS;
+  const parties = tab === "in" ? buyers : suppliers;
 
   const filteredPayments = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -128,22 +210,44 @@ export default function AgentPayments() {
     return { inTotal, outTotal };
   }, [payments]);
 
-  function submitForm(e) {
+  const totalOwed = buyers.reduce((sum, b) => sum + b.outstanding, 0);
+  const totalPayable = suppliers.reduce((sum, x) => sum + x.payable, 0);
+
+  // paying more than is due is allowed (buyer overpayment becomes an advance
+  // credit) — just make it visible before saving
+  const selectedParty = parties.find((p) => p.id === Number(form.partyId));
+  const amountDue = selectedParty
+    ? tab === "in"
+      ? selectedParty.outstanding
+      : selectedParty.payable
+    : 0;
+  const overpaying = Boolean(selectedParty) && Number(form.amount) > amountDue;
+
+  async function submitForm(e) {
     e.preventDefault();
     const party = parties.find((p) => p.id === Number(form.partyId));
     if (!party || !form.amount) return;
-    const newPayment = {
-      payment_id: Math.max(0, ...payments.map((p) => p.payment_id)) + 1,
-      direction: tab,
-      party_name: party.name,
-      amount: Number(form.amount),
-      method: form.method,
-      reference: form.reference,
-      date: new Date().toISOString().slice(0, 10),
-    };
-    setPayments((prev) => [newPayment, ...prev]);
+    setSaving(true);
+    setFormError(null);
+    setNotice(null);
+    const { data, error } = await createPayment({
+      account_id: party.account_id,
+      amount_paid: Number(form.amount),
+      payment_method: form.method,
+      transaction_reference: form.reference.trim() || undefined,
+    });
+    setSaving(false);
+    if (error) {
+      setFormError(error);
+      return;
+    }
+    setPayments((prev) => [toPayment(data, { name: party.name, direction: tab }), ...prev]);
+    setNotice(
+      `Payment recorded for ${party.name}. Receipt ${data.receipt_number} generated.`
+    );
     setForm(emptyForm());
     setFormOpen(false);
+    refreshParty(tab, party.id);
   }
 
   return (
@@ -177,6 +281,25 @@ export default function AgentPayments() {
       </div>
 
       <div className="px-6 sm:px-8">
+        {loadError && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#faeaea", color: "#b5544a" }}
+          >
+            {loadError}
+          </div>
+        )}
+        {loading && (
+          <p className="mt-6 text-sm cw-text-5c6b57">Loading payments…</p>
+        )}
+        {notice && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#e8f3e6", color: "#2f6b34" }}
+          >
+            {notice}
+          </div>
+        )}
         {/* Green spotlight — mirrors the dashboard's "Owed to suppliers" accent card */}
         <div className="mt-6 rounded-2xl cw-bg-1e4620 p-6 text-white shadow-sm">
           <div className="flex items-center gap-2">
@@ -184,10 +307,8 @@ export default function AgentPayments() {
             <h3 className="font-serif text-lg">Owed to suppliers</h3>
           </div>
           <p className="mt-1 text-sm text-white/70">
-            {MOCK_SUPPLIERS.reduce((s, x) => s + x.payable, 0) > 0
-              ? `${currency(
-                  MOCK_SUPPLIERS.reduce((s, x) => s + x.payable, 0)
-                )} still to settle across your suppliers.`
+            {totalPayable > 0
+              ? `${currency(totalPayable)} still to settle across your suppliers.`
               : "Nothing outstanding right now."}
           </p>
           <button
@@ -220,17 +341,13 @@ export default function AgentPayments() {
           <StatCard
             icon={Wallet}
             label="Buyers owe you"
-            value={currency(
-              MOCK_BUYERS.reduce((s, b) => s + b.outstanding, 0)
-            )}
+            value={currency(totalOwed)}
             tone="light"
           />
           <StatCard
             icon={Wallet}
             label="You owe suppliers"
-            value={currency(
-              MOCK_SUPPLIERS.reduce((s, s2) => s + s2.payable, 0)
-            )}
+            value={currency(totalPayable)}
             tone="light"
           />
         </div>
@@ -287,7 +404,7 @@ export default function AgentPayments() {
             </thead>
             <tbody>
               {filteredPayments.map((p) => {
-                const Icon = METHOD_ICON[p.method];
+                const Icon = METHOD_ICON[p.method] || Landmark;
                 return (
                   <tr
                     key={p.payment_id}
@@ -311,7 +428,7 @@ export default function AgentPayments() {
                     <td className="px-5 py-4">
                       <span className="inline-flex items-center gap-1.5 text-xs capitalize cw-text-5c6b57">
                         <Icon className="h-3.5 w-3.5" />
-                        {p.method}
+                        {String(p.method).replace("_", " ")}
                       </span>
                     </td>
                     <td className="px-5 py-4 text-xs cw-text-8a9a86">
@@ -321,7 +438,7 @@ export default function AgentPayments() {
                   </tr>
                 );
               })}
-              {filteredPayments.length === 0 && (
+              {!loading && filteredPayments.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-5 py-10 text-center">
                     <div className="flex flex-col items-center gap-2 cw-text-8a9a86">
@@ -355,7 +472,10 @@ export default function AgentPayments() {
                 </h2>
               </div>
               <button
-                onClick={() => setFormOpen(false)}
+                onClick={() => {
+                  setFormOpen(false);
+                  setFormError(null);
+                }}
                 className="rounded-full p-2 cw-text-5c6b57 cw-hoverbg-eef1e6"
                 aria-label="Close"
               >
@@ -366,7 +486,10 @@ export default function AgentPayments() {
               <div className="flex gap-2 rounded-full cw-bg-eef1e6 p-1">
                 <button
                   type="button"
-                  onClick={() => setTab("in")}
+                  onClick={() => {
+                    setTab("in");
+                    setForm((f) => ({ ...f, partyId: "" }));
+                  }}
                   className={`flex-1 rounded-full py-1.5 text-xs font-medium ${
                     tab === "in"
                       ? "bg-white cw-text-1e4620 shadow-sm"
@@ -377,7 +500,10 @@ export default function AgentPayments() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTab("out")}
+                  onClick={() => {
+                    setTab("out");
+                    setForm((f) => ({ ...f, partyId: "" }));
+                  }}
                   className={`flex-1 rounded-full py-1.5 text-xs font-medium ${
                     tab === "out"
                       ? "bg-white cw-text-1e4620 shadow-sm"
@@ -419,7 +545,8 @@ export default function AgentPayments() {
                 <input
                   required
                   type="number"
-                  min="1"
+                  min="0.01"
+                  step="0.01"
                   value={form.amount}
                   onChange={(e) =>
                     setForm({ ...form, amount: e.target.value })
@@ -427,6 +554,13 @@ export default function AgentPayments() {
                   className="input"
                   placeholder="0"
                 />
+                {overpaying && (
+                  <span className="mt-1 block text-xs" style={{ color: "#8a5a10" }}>
+                    {tab === "in"
+                      ? `More than the ${currency(amountDue)} this buyer owes — the extra is kept as advance credit.`
+                      : `More than the ${currency(amountDue)} you owe this supplier.`}
+                  </span>
+                )}
               </label>
 
               <label className="block">
@@ -442,7 +576,8 @@ export default function AgentPayments() {
                 >
                   <option value="cash">Cash</option>
                   <option value="card">Card</option>
-                  <option value="other">Other (bank transfer, etc.)</option>
+                  <option value="bank_transfer">Bank transfer</option>
+                  <option value="other">Other</option>
                 </select>
               </label>
 
@@ -460,11 +595,20 @@ export default function AgentPayments() {
                 />
               </label>
 
+              {formError && (
+                <div
+                  className="rounded-xl px-4 py-2.5 text-sm"
+                  style={{ background: "#faeaea", color: "#b5544a" }}
+                >
+                  {formError}
+                </div>
+              )}
               <button
                 type="submit"
+                disabled={saving}
                 className="w-full rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95"
               >
-                Save payment & generate receipt
+                {saving ? "Saving…" : "Save payment & generate receipt"}
               </button>
             </form>
           </div>

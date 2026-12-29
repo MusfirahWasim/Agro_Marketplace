@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Search,
   SlidersHorizontal,
@@ -11,6 +11,8 @@ import {
   MapPin,
   IdCard,
 } from "lucide-react";
+import { listBuyers, createBuyer } from "../handlers/buyer";
+import { getBuyerAccount } from "../handlers/account";
 
 /**
  * AgentBuyers.jsx
@@ -19,53 +21,6 @@ import {
  * Buyers have no website accounts in V2; the agent registers them here.
  * Maps to `buyers` (+ aggregated outstanding from `accounts`/`transactions`).
  */
-
-const MOCK_BUYERS = [
-  {
-    buyer_id: 301,
-    name: "Rashid Traders",
-    phone: "0300-1234567",
-    cnic: "35201-1234567-1",
-    address: "Shop 12, Grain Market, Lahore",
-    credit_limit: 200000,
-    outstanding_balance: 84500,
-    active_status: 1,
-    created_at: "2026-03-02",
-  },
-  {
-    buyer_id: 302,
-    name: "Fatima Provision Store",
-    phone: "0321-9988776",
-    cnic: "35202-7654321-9",
-    address: "Main Bazaar, Faisalabad",
-    credit_limit: 100000,
-    outstanding_balance: 0,
-    active_status: 1,
-    created_at: "2026-04-11",
-  },
-  {
-    buyer_id: 303,
-    name: "Ali Wholesale Mart",
-    phone: "0333-4455667",
-    cnic: "35203-2233445-3",
-    address: "Vegetable Market, Multan",
-    credit_limit: 150000,
-    outstanding_balance: 152300,
-    active_status: 1,
-    created_at: "2026-05-20",
-  },
-  {
-    buyer_id: 304,
-    name: "Noor Traders",
-    phone: "0345-1122334",
-    cnic: "35204-5566778-2",
-    address: "Fruit Bazaar, Karachi",
-    credit_limit: 50000,
-    outstanding_balance: 12000,
-    active_status: 0,
-    created_at: "2026-01-15",
-  },
-];
 
 const FILTERS = ["all", "active", "inactive", "over_limit"];
 const FILTER_LABEL = {
@@ -109,8 +64,64 @@ function emptyForm() {
   };
 }
 
+// API buyer -> the shape this page renders. Decimals arrive as strings, and
+// the outstanding balance isn't on the buyer (it comes from the ledger).
+function toRow(b, outstanding = 0) {
+  return {
+    buyer_id: b.buyer_id,
+    name: b.name,
+    phone: b.phone || "—",
+    cnic: b.cnic || "—",
+    address: b.billing_address || b.shipping_address || "—",
+    credit_limit: Number(b.credit_limit) || 0,
+    outstanding_balance: outstanding,
+    active_status: b.active_status,
+    created_at: String(b.created_at).slice(0, 10),
+  };
+}
+
 export default function AgentBuyers() {
-  const [buyers, setBuyers] = useState(MOCK_BUYERS);
+  const [buyers, setBuyers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function load() {
+      setLoading(true);
+      const res = await listBuyers({ limit: 500 });
+      if (cancelled) return;
+      if (res.error) {
+        setLoadError(res.error);
+        setLoading(false);
+        return;
+      }
+
+      // outstanding = what the buyer owes. Buyer ledger balances are
+      // positive when owed (an advance payment shows as negative -> 0).
+      // One account request per buyer — fine at this scale.
+      const accounts = await Promise.all(res.data.map((b) => getBuyerAccount(b.buyer_id)));
+      if (cancelled) return;
+
+      let incomplete = false;
+      const rows = res.data.map((b, i) => {
+        const acc = accounts[i];
+        if (acc.error) incomplete = true;
+        return toRow(b, acc.data ? Math.max(0, Number(acc.data.current_balance)) : 0);
+      });
+      setBuyers(rows);
+      setLoadError(
+        incomplete ? "Some outstanding balances couldn't be loaded and are shown as 0." : null
+      );
+      setLoading(false);
+    }
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [selected, setSelected] = useState(null);
@@ -127,15 +138,15 @@ export default function AgentBuyers() {
         b.cnic.includes(q);
       const matchesFilter =
         filter === "all" ||
-        (filter === "active" && b.active_status === 1) ||
-        (filter === "inactive" && b.active_status === 0) ||
+        (filter === "active" && b.active_status) ||
+        (filter === "inactive" && !b.active_status) ||
         (filter === "over_limit" && b.outstanding_balance > b.credit_limit);
       return matchesQuery && matchesFilter;
     });
   }, [buyers, query, filter]);
 
   const totals = useMemo(() => {
-    const active = buyers.filter((b) => b.active_status === 1).length;
+    const active = buyers.filter((b) => b.active_status).length;
     const outstanding = buyers.reduce((s, b) => s + b.outstanding_balance, 0);
     const overLimit = buyers.filter(
       (b) => b.outstanding_balance > b.credit_limit
@@ -143,20 +154,23 @@ export default function AgentBuyers() {
     return { active, outstanding, overLimit };
   }, [buyers]);
 
-  function submitForm(e) {
+  async function submitForm(e) {
     e.preventDefault();
-    const newBuyer = {
-      buyer_id: Math.max(0, ...buyers.map((b) => b.buyer_id)) + 1,
-      name: form.name,
-      phone: form.phone,
-      cnic: form.cnic,
-      address: form.address,
-      credit_limit: Number(form.credit_limit) || 0,
-      outstanding_balance: 0,
-      active_status: 1,
-      created_at: new Date().toISOString().slice(0, 10),
-    };
-    setBuyers((prev) => [newBuyer, ...prev]);
+    setSaving(true);
+    setFormError(null);
+    const { data, error } = await createBuyer({
+      name: form.name.trim(),
+      phone: form.phone.trim() || undefined,
+      cnic: form.cnic.trim() || undefined,
+      billing_address: form.address.trim() || undefined,
+      credit_limit: form.credit_limit === "" ? undefined : Number(form.credit_limit),
+    });
+    setSaving(false);
+    if (error) {
+      setFormError(error);
+      return;
+    }
+    setBuyers((prev) => [toRow(data), ...prev]);
     setForm(emptyForm());
     setFormOpen(false);
   }
@@ -188,6 +202,17 @@ export default function AgentBuyers() {
       </div>
 
       <div className="px-6 sm:px-8">
+        {loadError && (
+          <div
+            className="mt-6 rounded-2xl px-5 py-3 text-sm"
+            style={{ background: "#faeaea", color: "#b5544a" }}
+          >
+            {loadError}
+          </div>
+        )}
+        {loading && (
+          <p className="mt-6 text-sm cw-text-5c6b57">Loading buyers…</p>
+        )}
         {/* Green spotlight — mirrors the dashboard's "Owed to suppliers" accent card */}
         <div className="mt-6 rounded-2xl cw-bg-1e4620 p-6 text-white shadow-sm">
           <div className="flex items-center gap-2">
@@ -231,7 +256,7 @@ export default function AgentBuyers() {
           <StatCard
             icon={Users}
             label="Inactive"
-            value={buyers.filter((b) => b.active_status === 0).length}
+            value={buyers.filter((b) => !b.active_status).length}
             sub="Not currently buying"
             tone="light"
           />
@@ -330,7 +355,7 @@ export default function AgentBuyers() {
                   </tr>
                 );
               })}
-              {filtered.length === 0 && (
+              {!loading && filtered.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-5 py-10 text-center">
                     <EmptyRow />
@@ -381,7 +406,7 @@ export default function AgentBuyers() {
               </button>
             );
           })}
-          {filtered.length === 0 && (
+          {!loading && filtered.length === 0 && (
             <div className="rounded-2xl bg-white p-8 shadow-sm cw-ring-1e4620-8">
               <EmptyRow />
             </div>
@@ -437,7 +462,10 @@ export default function AgentBuyers() {
       {/* Register buyer drawer form */}
       {formOpen && (
         <Drawer
-          onClose={() => setFormOpen(false)}
+          onClose={() => {
+            setFormOpen(false);
+            setFormError(null);
+          }}
           title="Register buyer"
           eyebrow="New buyer"
         >
@@ -490,11 +518,20 @@ export default function AgentBuyers() {
                 placeholder="0"
               />
             </Field>
+            {formError && (
+              <div
+                className="rounded-xl px-4 py-2.5 text-sm"
+                style={{ background: "#faeaea", color: "#b5544a" }}
+              >
+                {formError}
+              </div>
+              )}
             <button
               type="submit"
+              disabled={saving}
               className="w-full rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95"
             >
-              Save buyer
+              {saving ? "Saving…" : "Save buyer"}
             </button>
           </form>
         </Drawer>

@@ -1,5 +1,5 @@
 from typing import List
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -39,11 +39,13 @@ async def get_commission(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    No explicit ownership check here — commission_service.get_commission
-    doesn't filter by agent_id. Low risk (commission_id isn't
-    enumerable data an agent could act on beyond viewing), but worth
-    tightening to a 403 if this ever needs to be strict.
+    Only the agent who earned this commission can read it. Anyone else gets
+    the same 404 as for an ID that doesn't exist — commission IDs are
+    sequential, and a row exposes the buyer's name, the product and the
+    amounts, so it isn't safe to leave open.
     """
     commission = await commission_service.get_commission(db, commission_id)
+    if commission.agent_id != agent.agent_id:
+        raise HTTPException(status_code=404, detail="Commission not found")
     commission.payout_status = await commission_service.get_payout_status(db, commission)
     return commission

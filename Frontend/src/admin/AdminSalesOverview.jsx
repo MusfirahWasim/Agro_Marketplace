@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Search, Calendar, Loader2, Wheat, Coins, Receipt } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
-import Topbar from "./Topbar";
-import { getSales } from "../handlers/sale";
+import DemoDataNotice from "../common/DemoDataNotice";
+import { getDemoSales } from "../data/demoAdminData";
 
 /**
  * AdminSalesOverview.jsx
@@ -18,14 +18,7 @@ import { getSales } from "../handlers/sale";
  * the card grid used on AdminAgents/AdminBuyersSuppliers) since financial
  * ledger rows scan better dense than as cards.
  *
- * Expects:
- *   getSales({ startDate, endDate, status, query }) from ../handlers/sale.js
- *     -> resolves to an array shaped roughly like:
- *        { id, sale_date, agent_name, buyer_name, items_count,
- *          total_amount, commission_amount, status }
- * sale.js is listed in the spec as "reuse/rename order.js" with no exact
- * admin-filtering signature given, so the filter params above are assumed —
- * adjust to match whatever routers/sale.py actually accepts.
+ * Uses local preview data until an admin-scoped sales report endpoint exists.
  */
 
 const COLORS = {
@@ -111,14 +104,14 @@ export default function AdminSalesOverview() {
     async function load() {
       setStatus("loading");
       try {
-        const res = await getSales({
+        const res = getDemoSales({
           startDate: startDate || undefined,
           endDate: endDate || undefined,
           status: statusFilter !== "all" ? statusFilter : undefined,
           query: query.trim() || undefined,
         });
         if (cancelled) return;
-        setSales(res ?? []);
+        setSales(res);
         setStatus("ready");
       } catch (err) {
         if (cancelled) return;
@@ -157,9 +150,8 @@ export default function AdminSalesOverview() {
         .font-urdu { font-family: 'Noto Nastaliq Urdu', serif; }
       `}</style>
 
-      <Topbar />
-
       <div dir={isRTL ? "rtl" : "ltr"} className="flex-1 w-full font-body px-6 sm:px-12 py-10">
+        <DemoDataNotice />
         <header className="pb-5 mb-6 border-b" style={{ borderColor: COLORS.border }}>
           <h1 className={`text-3xl mb-1 ${isRTL ? "font-urdu" : "font-display"}`} style={{ color: COLORS.ink }}>
             {t("admin.salesOverview.title")}
