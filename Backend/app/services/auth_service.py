@@ -83,12 +83,6 @@ async def login(db: AsyncSession, data: LoginRequest) -> dict:
     if not user or not verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
-    if user.role == "ADMIN":
-        raise HTTPException(
-            status_code=403,
-            detail="Administrator accounts cannot sign in through this website.",
-        )
-
     if not user.active_status or (
         user.role == "COMMISSION_AGENT" and not user.is_approved
     ):
@@ -116,7 +110,7 @@ async def refresh_access_token(db: AsyncSession, refresh_token: str) -> dict:
     result = await db.execute(select(User).where(User.user_id == int(user_id)))
     user = result.scalar_one_or_none()
 
-    if not user or user.role == "ADMIN" or not user.active_status or (
+    if not user or not user.active_status or (
         user.role == "COMMISSION_AGENT" and not user.is_approved
     ):
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")

@@ -8,6 +8,7 @@ import { login } from "../handlers/auth";
 
 // Maps the REAL role returned by the backend to a route.
 const ROLE_ROUTES = {
+  ADMIN: "/admin/dashboard",
   COMMISSION_AGENT: "/agent/dashboard",
 };
 

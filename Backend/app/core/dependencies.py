@@ -35,11 +35,10 @@ async def get_current_user(
     result = await db.execute(select(User).where(User.user_id == int(user_id)))
     user = result.scalar_one_or_none()
 
-    if user is None or user.role == "ADMIN" or not user.active_status or (
+    if user is None or not user.active_status or (
         user.role == "COMMISSION_AGENT" and not user.is_approved
     ):
-        # Both pending signups and suspended agents are inactive and cannot
-        # access authenticated endpoints.
+        # Inactive users and pending agents cannot access authenticated endpoints.
         raise credentials_exception
 
     return user

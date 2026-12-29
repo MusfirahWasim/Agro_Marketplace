@@ -26,9 +26,8 @@ async def signup(data: SignupRequest, db: AsyncSession = Depends(get_db)):
 @router.post("/login", response_model=TokenResponse)
 async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     """
-    Public login endpoint for commission agents only. Administrator
-    accounts are provisioned outside this website and cannot sign in
-    through this interface.
+    Public login endpoint for active administrators and approved commission
+    agents. Administrators are provisioned separately and cannot self-register.
     """
     return await auth_service.login(db, data)
 
