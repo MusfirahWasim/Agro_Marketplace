@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Search,
   SlidersHorizontal,
@@ -77,6 +78,7 @@ function toRow(s, { open = 0, payable = 0 } = {}) {
 }
 
 export default function AgentSuppliers() {
+  const navigate = useNavigate();
   const [suppliers, setSuppliers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -240,7 +242,11 @@ export default function AgentSuppliers() {
                 } supplier(s).`
               : "Nothing outstanding right now."}
           </p>
-          <button className="mt-4 w-full rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95 sm:w-auto">
+          <button
+            type="button"
+            onClick={() => navigate("/agent/settlements")}
+            className="mt-4 w-full rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95 sm:w-auto"
+          >
             Settle now
           </button>
         </div>
@@ -451,10 +457,22 @@ export default function AgentSuppliers() {
               </div>
             </div>
             <div className="flex flex-col gap-2">
-              <button className="rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95">
+              <button
+                type="button"
+                onClick={() => navigate("/agent/ledger", {
+                  state: { partyId: `S-${selected.supplier_id}`, action: "payment" },
+                })}
+                className="rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95"
+              >
                 Settle payment
               </button>
-              <button className="rounded-full bg-white px-5 py-2.5 text-sm font-medium cw-text-1e4620 cw-ring-1e4620-15 cw-hoverbg-eef1e6">
+              <button
+                type="button"
+                onClick={() => navigate("/agent/ledger", {
+                  state: { partyId: `S-${selected.supplier_id}` },
+                })}
+                className="rounded-full bg-white px-5 py-2.5 text-sm font-medium cw-text-1e4620 cw-ring-1e4620-15 cw-hoverbg-eef1e6"
+              >
                 View full ledger
               </button>
             </div>

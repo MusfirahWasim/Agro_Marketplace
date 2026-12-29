@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Search,
   SlidersHorizontal,
@@ -81,6 +82,7 @@ function toRow(b, outstanding = 0) {
 }
 
 export default function AgentBuyers() {
+  const navigate = useNavigate();
   const [buyers, setBuyers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -448,10 +450,22 @@ export default function AgentBuyers() {
               </div>
             </div>
             <div className="flex flex-col gap-2">
-              <button className="rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95">
+              <button
+                type="button"
+                onClick={() => navigate("/agent/ledger", {
+                  state: { partyId: `B-${selected.buyer_id}`, action: "payment" },
+                })}
+                className="rounded-full cw-bg-f0b84c px-5 py-2.5 text-sm font-semibold cw-text-3a2a06 hover:brightness-95"
+              >
                 Record a payment
               </button>
-              <button className="rounded-full bg-white px-5 py-2.5 text-sm font-medium cw-text-1e4620 cw-ring-1e4620-15 cw-hoverbg-eef1e6">
+              <button
+                type="button"
+                onClick={() => navigate("/agent/ledger", {
+                  state: { partyId: `B-${selected.buyer_id}` },
+                })}
+                className="rounded-full bg-white px-5 py-2.5 text-sm font-medium cw-text-1e4620 cw-ring-1e4620-15 cw-hoverbg-eef1e6"
+              >
                 View full ledger
               </button>
             </div>
