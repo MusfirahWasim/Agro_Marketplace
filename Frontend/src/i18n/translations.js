@@ -1005,8 +1005,9 @@ export const translations = {
       },
       agents: {
         title: "Commission agents",
-        subtitle: "Approve or reject new agent signups, and browse agents already on the platform.",
+        subtitle: "Browse all agents, filter by status, and manage pending approvals and account access.",
         tabs: {
+          all: "All agents",
           pending: "Pending",
           active: "Active",
           inactive: "Inactive",
@@ -1019,6 +1020,7 @@ export const translations = {
         loading: "Loading agents…",
         loadError: "Couldn't load agents. Check the connection and try again.",
         empty: {
+          all: "No agents found.",
           pending: "No agent signups waiting on approval.",
           active: "No active agents yet.",
           inactive: "No inactive agents.",
@@ -2241,8 +2243,9 @@ export const translations = {
       },
       agents: {
         title: "کمیشن ایجنٹس",
-        subtitle: "نئے ایجنٹس کی سائن اپ درخواستیں منظور یا مسترد کریں، اور پہلے سے موجود ایجنٹس دیکھیں۔",
+        subtitle: "تمام ایجنٹس دیکھیں، حیثیت کے مطابق فلٹر کریں، اور منظوری یا اکاؤنٹ تک رسائی کا انتظام کریں۔",
         tabs: {
+          all: "تمام ایجنٹس",
           pending: "زیر التوا",
           active: "فعال",
           inactive: "غیر فعال",
@@ -2255,6 +2258,7 @@ export const translations = {
         loading: "ایجنٹس لوڈ ہو رہے ہیں…",
         loadError: "ایجنٹس لوڈ نہیں ہو سکے۔ کنکشن چیک کریں اور دوبارہ کوشش کریں۔",
         empty: {
+          all: "کوئی ایجنٹ نہیں ملا۔",
           pending: "منظوری کے منتظر کوئی نئے ایجنٹ نہیں۔",
           active: "ابھی تک کوئی فعال ایجنٹ نہیں۔",
           inactive: "کوئی غیر فعال ایجنٹ نہیں۔",

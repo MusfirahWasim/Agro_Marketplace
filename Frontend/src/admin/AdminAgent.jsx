@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Clock,
+  Users,
   UserCheck,
   UserX,
   Check,
@@ -8,7 +9,6 @@ import {
   Loader2,
   Mail,
   Phone,
-  MapPin,
   Calendar,
 } from "lucide-react";
 import { useLanguage } from "../i18n/LanguageContext";
@@ -23,15 +23,15 @@ import {
 /**
  * AdminAgents.jsx
  *
- * Approve/reject commission-agent signups, and browse agents who are
- * already approved, split by active/inactive.
+ * Browse all commission agents by default, filter by approval/active status,
+ * and approve, reject, activate, or deactivate agents.
  *
  * Visual system matches LoginPage.jsx / AdminDashboard.jsx: Fraunces for
  * display type, Inter for body, Noto Nastaliq Urdu when RTL, same
  * forest/gold palette, colors via inline style, useLanguage()/t() for copy.
  *
- * Pending signups are refreshed every 10 seconds. Approval, suspension,
- * and reactivation use the admin API and update the current list on success.
+ * Agent records are refreshed every 10 seconds. Actions update the current
+ * list immediately and use the admin API.
  */
 
 const COLORS = {
@@ -50,6 +50,7 @@ const COLORS = {
 };
 
 const TABS = [
+  { key: "all", icon: Users, labelKey: "admin.agents.tabs.all" },
   { key: "pending", icon: Clock, labelKey: "admin.agents.tabs.pending" },
   { key: "active", icon: UserCheck, labelKey: "admin.agents.tabs.active" },
   { key: "inactive", icon: UserX, labelKey: "admin.agents.tabs.inactive" },
@@ -65,12 +66,12 @@ function initials(name) {
     .join("");
 }
 
-function StatusBadge({ tab, t }) {
+function StatusBadge({ status, t }) {
   const styles = {
     pending: { bg: COLORS.errorBg, color: COLORS.errorText, labelKey: "admin.agents.badge.pending" },
     active: { bg: "#e8f0e4", color: COLORS.forest, labelKey: "admin.agents.badge.active" },
     inactive: { bg: COLORS.greige, color: COLORS.muted, labelKey: "admin.agents.badge.inactive" },
-  }[tab];
+  }[status];
 
   return (
     <span
@@ -84,7 +85,6 @@ function StatusBadge({ tab, t }) {
 
 function AgentCard({
   agent,
-  tab,
   t,
   isRTL,
   onApprove,
@@ -95,6 +95,11 @@ function AgentCard({
   const [showReject, setShowReject] = useState(false);
   const [reason, setReason] = useState("");
   const busy = ["approving", "rejecting", "activating", "deactivating"].includes(actionState);
+  const agentStatus = !agent.is_approved
+    ? "pending"
+    : agent.active_status
+      ? "active"
+      : "inactive";
 
   return (
     <div className="rounded-xl border p-4" style={{ borderColor: COLORS.border, backgroundColor: "white" }}>
@@ -114,7 +119,7 @@ function AgentCard({
             >
               {agent.name}
             </h3>
-            <StatusBadge tab={tab} t={t} />
+            <StatusBadge status={agentStatus} t={t} />
           </div>
 
           <div className="mt-1.5 flex flex-col gap-1 text-xs" style={{ color: COLORS.muted }}>
@@ -126,11 +131,6 @@ function AgentCard({
             {agent.phone && (
               <span className="flex items-center gap-1.5">
                 <Phone size={12} /> {agent.phone}
-              </span>
-            )}
-            {agent.city && (
-              <span className="flex items-center gap-1.5">
-                <MapPin size={12} /> {agent.city}
               </span>
             )}
             {agent.created_at && (
@@ -145,7 +145,7 @@ function AgentCard({
         </div>
       </div>
 
-      {tab === "pending" && (
+      {agentStatus === "pending" && (
         <div className="mt-3 pt-3 border-t" style={{ borderColor: COLORS.border }}>
           {!showReject ? (
             <div className="flex gap-2">
@@ -216,27 +216,27 @@ function AgentCard({
           )}
         </div>
       )}
-      {tab !== "pending" && (
+      {agentStatus !== "pending" && (
         <div className="mt-3 pt-3 border-t" style={{ borderColor: COLORS.border }}>
           <button
             type="button"
             disabled={busy}
-            onClick={() => onSetActive(agent, tab === "inactive")}
+            onClick={() => onSetActive(agent, agentStatus === "inactive")}
             className="w-full flex items-center justify-center gap-1.5 text-sm font-medium py-2 rounded-lg border disabled:opacity-60"
             style={
-              tab === "active"
+              agentStatus === "active"
                 ? { borderColor: COLORS.errorText, color: COLORS.errorText }
                 : { backgroundColor: COLORS.forest, color: "white" }
             }
           >
             {busy ? (
               <Loader2 size={14} className="animate-spin" />
-            ) : tab === "active" ? (
+            ) : agentStatus === "active" ? (
               <UserX size={14} />
             ) : (
               <UserCheck size={14} />
             )}
-            {tab === "active" ? t("admin.agents.deactivate") : t("admin.agents.activate")}
+            {agentStatus === "active" ? t("admin.agents.deactivate") : t("admin.agents.activate")}
           </button>
         </div>
       )}
@@ -246,7 +246,7 @@ function AgentCard({
 
 export default function AdminAgents() {
   const { t, isRTL } = useLanguage();
-  const [tab, setTab] = useState("pending");
+  const [tab, setTab] = useState("all");
   const [agents, setAgents] = useState([]);
   const [status, setStatus] = useState("loading"); // loading | ready | error
   const [actionStates, setActionStates] = useState({}); // agentId -> "approving" | "rejecting"
@@ -266,10 +266,13 @@ export default function AdminAgents() {
 
       try {
         const { data, error } =
-          tab === "pending" ? await getPendingAgents() : await getAgents(tab);
+          tab === "pending"
+            ? await getPendingAgents()
+            : await getAgents(tab === "all" ? undefined : tab);
         if (cancelled) return;
         if (error) throw new Error(error);
-        setAgents((data ?? []).map((agent) => ({ ...agent, id: agent.user_id })));
+        if (!Array.isArray(data)) throw new Error("The agent list response was invalid.");
+        setAgents(data.map((agent) => ({ ...agent, id: agent.user_id })));
         setStatus("ready");
       } catch (error) {
         if (cancelled) return;
@@ -282,7 +285,9 @@ export default function AdminAgents() {
 
     refresh(true);
     const timer =
-      tab === "pending" ? window.setInterval(() => refresh(false), 10000) : null;
+      tab === "all" || tab === "pending"
+        ? window.setInterval(() => refresh(false), 10000)
+        : null;
 
     return () => {
       cancelled = true;
@@ -295,7 +300,15 @@ export default function AdminAgents() {
     try {
       const { error } = await approveAgent(agent.id);
       if (error) throw new Error(error);
-      setAgents((prev) => prev.filter((a) => a.id !== agent.id));
+      setAgents((prev) =>
+        tab === "all"
+          ? prev.map((item) =>
+              item.id === agent.id
+                ? { ...item, is_approved: true, active_status: true }
+                : item
+            )
+          : prev.filter((item) => item.id !== agent.id)
+      );
       setBanner({ type: "success", message: t("admin.agents.approvedToast", { name: agent.name }) });
     } catch (err) {
       console.error("Failed to approve agent:", err);
@@ -336,7 +349,13 @@ export default function AdminAgents() {
     try {
       const { error } = await setAgentActive(agent.id, active);
       if (error) throw new Error(error);
-      setAgents((previous) => previous.filter((item) => item.id !== agent.id));
+      setAgents((previous) =>
+        tab === "all"
+          ? previous.map((item) =>
+              item.id === agent.id ? { ...item, active_status: active } : item
+            )
+          : previous.filter((item) => item.id !== agent.id)
+      );
       setBanner({
         type: "success",
         message: t(
@@ -438,7 +457,6 @@ export default function AdminAgents() {
               <AgentCard
                 key={agent.id}
                 agent={agent}
-                tab={tab}
                 t={t}
                 isRTL={isRTL}
                 onApprove={handleApprove}
